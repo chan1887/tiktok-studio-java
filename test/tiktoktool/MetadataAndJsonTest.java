@@ -34,7 +34,8 @@ public final class MetadataAndJsonTest {
                 test("normalizeProfileUrlRejectsInvalidInputs", MetadataAndJsonTest::testNormalizeProfileUrlRejectsInvalidInputs),
                 test("extractHashtagsDedupUnicodeAndEmpty", MetadataAndJsonTest::testExtractHashtagsDedupUnicodeAndEmpty),
                 test("parseJsonLineFullAndFallbacks", MetadataAndJsonTest::testParseJsonLineFullAndFallbacks),
-                test("parseJsonLineNullCountsAndNonJson", MetadataAndJsonTest::testParseJsonLineNullCountsAndNonJson)
+                test("parseJsonLineNullCountsAndNonJson", MetadataAndJsonTest::testParseJsonLineNullCountsAndNonJson),
+                test("normalizeProfileUrlSchemelessAndHardening", MetadataAndJsonTest::testNormalizeProfileUrlSchemelessAndHardening)
         );
     }
 
@@ -260,5 +261,40 @@ public final class MetadataAndJsonTest {
         assertNull(meta.getDurationSeconds(), "0 duration -> null");
         assertEquals("-", VideoMetadata.formatCount(meta.getLikes()), "null formatted count");
         assertEquals("-", VideoMetadata.formatCount(-5L), "negative formatted count");
+    }
+
+    private static void testNormalizeProfileUrlSchemelessAndHardening() {
+        assertEquals(
+                "https://www.tiktok.com/@creator",
+                TikTokMetadataParser.normalizeProfileUrl("www.tiktok.com/@creator"),
+                "Schemeless www.tiktok.com URL normalized to https");
+        assertEquals(
+                "https://tiktok.com/@creator/video/999",
+                TikTokMetadataParser.normalizeProfileUrl("tiktok.com/@creator/video/999"),
+                "Schemeless apex tiktok.com URL normalized to https");
+        assertEquals(
+                "https://vm.tiktok.com/ZM8xyz",
+                TikTokMetadataParser.normalizeProfileUrl("vm.tiktok.com/ZM8xyz"),
+                "Schemeless vm.tiktok.com URL normalized to https");
+
+        String[] rejected = {
+                "tiktok.com.evil.com/@user",
+                "user@www.tiktok.com/@user",
+                "javascript:alert(1)",
+                "user@evil.com",
+                "user:pass"
+        };
+        for (String bad : rejected) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> TikTokMetadataParser.normalizeProfileUrl(bad),
+                    "Should reject unsafe/invalid input: " + bad);
+        }
+
+        // original_url fallback preferred over expiring cdn url, and sub-second duration rounds to 1s
+        String line = "{\"id\":\"55\",\"title\":\"Short\",\"original_url\":\"https://www.tiktok.com/@u/video/55\",\"url\":\"https://cdn.example/tmp.mp4\",\"duration\":0.4}";
+        VideoMetadata meta = TikTokMetadataParser.parseJsonLine(line, 1).orElseThrow(AssertionError::new);
+        assertEquals("https://www.tiktok.com/@u/video/55", meta.getUrl(), "original_url preferred over raw url");
+        assertEquals(Integer.valueOf(1), meta.getDurationSeconds(), "Sub-second positive duration rounds up to 1s");
     }
 }

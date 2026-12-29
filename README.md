@@ -7,7 +7,7 @@
     <img src="https://img.shields.io/badge/Java-11%2B-orange?style=for-the-badge&logo=openjdk&logoColor=white" alt="Java 11+" />
     <img src="https://img.shields.io/badge/External%20JARs-0-brightgreen?style=for-the-badge" alt="Zero External JARs" />
     <img src="https://img.shields.io/badge/UI-Dark%20Swing-0F172A?style=for-the-badge" alt="Dark Swing UI" />
-    <img src="https://img.shields.io/badge/Tests-30%2F30%20Passing-10B981?style=for-the-badge" alt="30/30 Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-49%2F49%20Passing-10B981?style=for-the-badge" alt="49/49 Tests Passing" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows" />
   </p>
 </div>
@@ -124,7 +124,7 @@ java -cp out\main tiktoktool.TikTokStudioApp
 jar --create --file TikTokStudioApp.jar --main-class tiktoktool.TikTokStudioApp -C out\main .
 ```
 
-### Run Offline Automated Tests (`30/30`)
+### Run Offline Automated Tests (`49/49`)
 ```powershell
 New-Item -ItemType Directory -Force out\test | Out-Null
 javac --release 11 -encoding UTF-8 -cp out\main -d out\test test\tiktoktool\*.java

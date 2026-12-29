@@ -32,10 +32,12 @@ public final class TikTokMetadataParser {
         }
 
         String lower = trimmed.toLowerCase(Locale.ROOT);
-        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+        boolean hasHttpScheme = lower.startsWith("http://") || lower.startsWith("https://");
+        if (hasHttpScheme || looksLikeSchemelessTikTokUrl(lower)) {
+            String candidate = hasHttpScheme ? trimmed : ("https://" + trimmed);
             final URI uri;
             try {
-                uri = URI.create(trimmed);
+                uri = URI.create(candidate);
             } catch (IllegalArgumentException ex) {
                 throw new IllegalArgumentException("Malformed TikTok URL: " + trimmed, ex);
             }
@@ -58,7 +60,7 @@ public final class TikTokMetadataParser {
             if (!lowerHost.equals("tiktok.com") && !lowerHost.endsWith(".tiktok.com")) {
                 throw new IllegalArgumentException("URL host must be tiktok.com or a subdomain of tiktok.com: " + host);
             }
-            return trimmed;
+            return candidate;
         }
 
         String handle = trimmed;
@@ -72,10 +74,20 @@ public final class TikTokMetadataParser {
         return "https://www.tiktok.com/@" + handle;
     }
 
+    private static boolean looksLikeSchemelessTikTokUrl(String lower) {
+        int slash = lower.indexOf('/');
+        if (slash <= 0) {
+            return false;
+        }
+        String hostPart = lower.substring(0, slash);
+        return hostPart.equals("tiktok.com") || hostPart.endsWith(".tiktok.com");
+    }
+
     private static boolean containsInvalidHandleChars(String handle) {
         for (int i = 0; i < handle.length(); i++) {
             char c = handle.charAt(i);
-            if (Character.isWhitespace(c) || c == '/' || c == '\\' || c == '?' || c == '#' || c == '&') {
+            if (Character.isWhitespace(c)
+                    || c == '/' || c == '\\' || c == '?' || c == '#' || c == '&' || c == ':' || c == '@') {
                 return true;
             }
         }
@@ -124,6 +136,9 @@ public final class TikTokMetadataParser {
         Long views = getLong(obj, "view_count");
 
         String url = getString(obj, "webpage_url");
+        if (url.isEmpty()) {
+            url = getString(obj, "original_url");
+        }
         if (url.isEmpty()) {
             url = getString(obj, "url");
         }
@@ -181,6 +196,9 @@ public final class TikTokMetadataParser {
             return null;
         }
         long rounded = Math.round(seconds);
+        if (rounded <= 0L) {
+            return 1;
+        }
         if (rounded > Integer.MAX_VALUE) {
             return Integer.MAX_VALUE;
         }

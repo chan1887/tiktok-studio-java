@@ -126,6 +126,15 @@ public final class CommandBuilder {
             Path outputFile,
             VisualEditSettings settings,
             Path voiceoverAudioFile) {
+        return buildFfmpegCommand(inputFile, outputFile, settings, voiceoverAudioFile, false);
+    }
+
+    static List<String> buildFfmpegCommand(
+            Path inputFile,
+            Path outputFile,
+            VisualEditSettings settings,
+            Path voiceoverAudioFile,
+            boolean forceEvenDimensions) {
         if (inputFile == null) {
             throw new IllegalArgumentException("inputFile must not be null.");
         }
@@ -156,6 +165,9 @@ public final class CommandBuilder {
                 }
                 cmd.add("-vf");
                 cmd.add(filterChain);
+            } else if (forceEvenDimensions) {
+                cmd.add("-vf");
+                cmd.add("crop=trunc(iw/2)*2:trunc(ih/2)*2");
             }
 
             cmd.add("-c:v");

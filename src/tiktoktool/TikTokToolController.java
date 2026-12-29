@@ -128,7 +128,37 @@ public class TikTokToolController {
 
     public static final String DOWNLOAD_HISTORY_FILE = ".downloaded_ids.txt";
     private static final java.util.regex.Pattern FILE_ID_PATTERN =
-            java.util.regex.Pattern.compile("\\[([A-Za-z0-9_-]{4,})\\]");
+            java.util.regex.Pattern.compile(
+                    "\\[([A-Za-z0-9_-]{4,})\\](?:_edited(?:_\\d+)?)?\\.(?:mp4|mkv|webm|mov)$",
+                    java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    public static final class BatchSelection {
+        private final List<VideoMetadata> candidates;
+        private final List<Integer> selectedIndices;
+        private final int preSkippedCount;
+
+        public BatchSelection(List<VideoMetadata> candidates, List<Integer> selectedIndices, int preSkippedCount) {
+            this.candidates = candidates == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(candidates));
+            this.selectedIndices = selectedIndices == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(selectedIndices));
+            this.preSkippedCount = Math.max(0, preSkippedCount);
+        }
+
+        public List<VideoMetadata> getCandidates() {
+            return candidates;
+        }
+
+        public List<Integer> getSelectedIndices() {
+            return selectedIndices;
+        }
+
+        public int getPreSkippedCount() {
+            return preSkippedCount;
+        }
+    }
 
     public static final class DownloadSummary {
         private final List<Path> outputFiles;
@@ -136,9 +166,10 @@ public class TikTokToolController {
         private final int failedCount;
         private final int skippedDuplicateCount;
         private final List<String> failureDetails;
+        private final List<VideoMetadata> succeededVideos;
 
         public DownloadSummary(List<Path> outputFiles, int totalAttempted) {
-            this(outputFiles, totalAttempted, 0, 0, Collections.emptyList());
+            this(outputFiles, totalAttempted, 0, 0, Collections.emptyList(), Collections.emptyList());
         }
 
         public DownloadSummary(
@@ -146,7 +177,7 @@ public class TikTokToolController {
                 int totalAttempted,
                 int failedCount,
                 List<String> failureDetails) {
-            this(outputFiles, totalAttempted, failedCount, 0, failureDetails);
+            this(outputFiles, totalAttempted, failedCount, 0, failureDetails, Collections.emptyList());
         }
 
         public DownloadSummary(
@@ -155,6 +186,16 @@ public class TikTokToolController {
                 int failedCount,
                 int skippedDuplicateCount,
                 List<String> failureDetails) {
+            this(outputFiles, totalAttempted, failedCount, skippedDuplicateCount, failureDetails, Collections.emptyList());
+        }
+
+        public DownloadSummary(
+                List<Path> outputFiles,
+                int totalAttempted,
+                int failedCount,
+                int skippedDuplicateCount,
+                List<String> failureDetails,
+                List<VideoMetadata> succeededVideos) {
             this.outputFiles = outputFiles == null
                     ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(outputFiles));
@@ -164,6 +205,9 @@ public class TikTokToolController {
             this.failureDetails = failureDetails == null
                     ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(failureDetails));
+            this.succeededVideos = succeededVideos == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(succeededVideos));
         }
 
         public List<Path> getOutputFiles() {
@@ -184,6 +228,10 @@ public class TikTokToolController {
 
         public List<String> getFailureDetails() {
             return failureDetails;
+        }
+
+        public List<VideoMetadata> getSucceededVideos() {
+            return succeededVideos;
         }
     }
 
@@ -277,9 +325,29 @@ public class TikTokToolController {
             Consumer<ProgressUpdate> onProgress,
             Consumer<String> onLog,
             BooleanSupplier cancelled) throws IOException, InterruptedException {
+        return fetchProfile(rawInput, maxVideos, onVideoFound, onProgress, onLog, null, cancelled);
+    }
+
+    public List<VideoMetadata> fetchProfile(
+            String rawInput,
+            int maxVideos,
+            Consumer<VideoMetadata> onVideoFound,
+            Consumer<ProgressUpdate> onProgress,
+            Consumer<String> onLog,
+            BooleanSupplier stopEarly,
+            BooleanSupplier cancelled) throws IOException, InterruptedException {
         String profileUrl = TikTokMetadataParser.normalizeProfileUrl(rawInput);
 
+        if (isCancelled(cancelled)) {
+            emitCancelled(onProgress, 0, maxVideos, "");
+            throw new CancellationException("Fetch cancelled by user.");
+        }
+
         ProcessExecutor.ToolStatus ytDlpStatus = executor.checkExecutable("yt-dlp");
+        if (isCancelled(cancelled)) {
+            emitCancelled(onProgress, 0, maxVideos, "");
+            throw new CancellationException("Fetch cancelled by user.");
+        }
         if (!ytDlpStatus.isAvailable()) {
             throw new IllegalStateException(
                     "yt-dlp is required to fetch TikTok videos, but it was not found in PATH. "
@@ -297,16 +365,22 @@ public class TikTokToolController {
                 "",
                 "Fetching videos from " + profileUrl + "..."));
 
-        final List<VideoMetadata> results = new ArrayList<>();
+        final List<VideoMetadata> results = Collections.synchronizedList(new ArrayList<VideoMetadata>());
         final AtomicInteger counter = new AtomicInteger(0);
         final List<String> stderrLines = Collections.synchronizedList(new ArrayList<String>());
+        final BooleanSupplier processStop = new BooleanSupplier() {
+            @Override
+            public boolean getAsBoolean() {
+                return isCancelled(cancelled) || isCancelled(stopEarly);
+            }
+        };
 
         ProcessExecutor.ProcessResult result = executor.executeSplit(
                 cmd,
                 new Consumer<String>() {
                     @Override
                     public void accept(String line) {
-                        if (isCancelled(cancelled)) {
+                        if (isCancelled(cancelled) || isCancelled(stopEarly)) {
                             return;
                         }
                         try {
@@ -344,12 +418,17 @@ public class TikTokToolController {
                         }
                     }
                 },
-                cancelled);
+                processStop);
 
-        if (result.isCancelled() || isCancelled(cancelled)) {
+        List<VideoMetadata> snapshot;
+        synchronized (results) {
+            snapshot = new ArrayList<>(results);
+        }
+
+        if (isCancelled(cancelled) || (result.isCancelled() && !isCancelled(stopEarly))) {
             emitProgress(onProgress, new ProgressUpdate(
                     Stage.CANCELLED,
-                    results.size(),
+                    snapshot.size(),
                     maxVideos,
                     0.0,
                     0.0,
@@ -358,13 +437,13 @@ public class TikTokToolController {
             throw new CancellationException("Fetch cancelled by user.");
         }
 
-        if (result.getExitCode() != 0 && results.isEmpty()) {
+        if (result.getExitCode() != 0 && snapshot.isEmpty()) {
             String errSummary = summarizeStderr(stderrLines);
             throw new IOException("yt-dlp failed to fetch videos (exit code " + result.getExitCode() + ")"
                     + (errSummary.isEmpty() ? "." : ": " + errSummary));
         }
 
-        if (results.isEmpty()) {
+        if (snapshot.isEmpty()) {
             throw new IllegalStateException(
                     "No videos were found for " + profileUrl
                             + ". The account may be private, have no public videos, or require an updated yt-dlp.");
@@ -372,13 +451,13 @@ public class TikTokToolController {
 
         emitProgress(onProgress, new ProgressUpdate(
                 Stage.COMPLETED,
-                results.size(),
-                results.size(),
+                snapshot.size(),
+                snapshot.size(),
                 100.0,
                 100.0,
                 "",
-                "Loaded " + results.size() + " video(s)."));
-        return Collections.unmodifiableList(results);
+                "Loaded " + snapshot.size() + " video(s)."));
+        return Collections.unmodifiableList(snapshot);
     }
 
     public DownloadSummary downloadAndProcess(
@@ -412,6 +491,21 @@ public class TikTokToolController {
             Consumer<ProgressUpdate> onProgress,
             Consumer<String> onLog,
             BooleanSupplier cancelled) throws IOException, InterruptedException {
+        return downloadAndProcess(
+                videos, saveDir, editSettings, enableVoiceover, skipAlreadyDownloaded,
+                null, onProgress, onLog, cancelled);
+    }
+
+    public DownloadSummary downloadAndProcess(
+            List<VideoMetadata> videos,
+            Path saveDir,
+            VisualEditSettings editSettings,
+            boolean enableVoiceover,
+            boolean skipAlreadyDownloaded,
+            Consumer<VideoMetadata> onVideoSucceeded,
+            Consumer<ProgressUpdate> onProgress,
+            Consumer<String> onLog,
+            BooleanSupplier cancelled) throws IOException, InterruptedException {
         if (videos == null || videos.isEmpty()) {
             throw new IllegalArgumentException("Please select at least one video to download.");
         }
@@ -420,7 +514,16 @@ public class TikTokToolController {
         boolean applyEdits = effective.isEnabled() && effective.hasActiveFilters();
         boolean needsFfmpeg = applyEdits || enableVoiceover;
 
+        if (isCancelled(cancelled)) {
+            emitCancelled(onProgress, 0, videos.size(), "");
+            throw new CancellationException("Download cancelled by user.");
+        }
+
         ProcessExecutor.ToolStatus ytDlpStatus = executor.checkExecutable("yt-dlp");
+        if (isCancelled(cancelled)) {
+            emitCancelled(onProgress, 0, videos.size(), "");
+            throw new CancellationException("Download cancelled by user.");
+        }
         if (!ytDlpStatus.isAvailable()) {
             throw new IllegalStateException(
                     "yt-dlp is required to download videos, but it was not found in PATH. "
@@ -429,6 +532,10 @@ public class TikTokToolController {
 
         if (needsFfmpeg) {
             ProcessExecutor.ToolStatus ffmpegStatus = executor.checkExecutable("ffmpeg");
+            if (isCancelled(cancelled)) {
+                emitCancelled(onProgress, 0, videos.size(), "");
+                throw new CancellationException("Download cancelled by user.");
+            }
             if (!ffmpegStatus.isAvailable()) {
                 throw new IllegalStateException(
                         "FFmpeg is required when visual edits or voiceover are enabled, but ffmpeg was not found in PATH. "
@@ -442,6 +549,7 @@ public class TikTokToolController {
 
         int total = videos.size();
         List<Path> savedFiles = new ArrayList<>();
+        List<VideoMetadata> succeededVideos = new ArrayList<>();
         List<String> failures = new ArrayList<>();
         int skippedDuplicates = 0;
 
@@ -453,7 +561,13 @@ public class TikTokToolController {
 
             VideoMetadata video = videos.get(i);
             if (video == null || video.getUrl().trim().isEmpty()) {
-                throw new IllegalArgumentException("Selected video at index " + (i + 1) + " has no valid URL.");
+                String msg = "Selected video at index " + (i + 1) + " has no valid URL.";
+                if (total == 1) {
+                    throw new IllegalArgumentException(msg);
+                }
+                failures.add(msg);
+                emitLog(onLog, "[SKIPPED " + (i + 1) + "/" + total + "] " + msg);
+                continue;
             }
 
             String videoKey = buildDedupKey(video);
@@ -481,12 +595,16 @@ public class TikTokToolController {
                     }
                 } else {
                     Path edited = downloadAndEditSingle(
-                            video, i, total, validatedDir, effective, enableVoiceover, onProgress, onLog, cancelled);
+                            video, i, total, validatedDir, effective, applyEdits, enableVoiceover, onProgress, onLog, cancelled);
                     savedFiles.add(edited);
                 }
+                succeededVideos.add(video);
                 if (!videoKey.isEmpty()) {
                     downloadedIds.add(videoKey);
                     recordDownloadedId(validatedDir, videoKey, onLog);
+                }
+                if (onVideoSucceeded != null) {
+                    onVideoSucceeded.accept(video);
                 }
             } catch (IOException ex) {
                 if (total == 1) {
@@ -532,7 +650,43 @@ public class TikTokToolController {
                 100.0,
                 "",
                 summaryMsg));
-        return new DownloadSummary(savedFiles, total, failures.size(), skippedDuplicates, failures);
+        return new DownloadSummary(savedFiles, total, failures.size(), skippedDuplicates, failures, succeededVideos);
+    }
+
+    public static BatchSelection selectDownloadBatch(
+            List<VideoMetadata> source,
+            java.util.Set<String> alreadyDownloadedIds,
+            boolean skipAlreadyDownloaded,
+            int limit) {
+        List<VideoMetadata> candidates = new ArrayList<>();
+        List<Integer> selectedIndices = new ArrayList<>();
+        int preSkipped = 0;
+        java.util.Set<String> seen = new java.util.LinkedHashSet<>();
+        if (skipAlreadyDownloaded && alreadyDownloadedIds != null) {
+            seen.addAll(alreadyDownloadedIds);
+        }
+        if (source != null) {
+            for (int idx = 0; idx < source.size(); idx++) {
+                VideoMetadata item = source.get(idx);
+                if (item == null) {
+                    continue;
+                }
+                String key = buildDedupKey(item);
+                if (skipAlreadyDownloaded && !key.isEmpty() && seen.contains(key)) {
+                    preSkipped++;
+                    continue;
+                }
+                if (skipAlreadyDownloaded && !key.isEmpty()) {
+                    seen.add(key);
+                }
+                candidates.add(item);
+                selectedIndices.add(Integer.valueOf(idx));
+                if (limit > 0 && candidates.size() >= limit) {
+                    break;
+                }
+            }
+        }
+        return new BatchSelection(candidates, selectedIndices, preSkipped);
     }
 
     private static int indexOrZero(int i) {
@@ -570,11 +724,8 @@ public class TikTokToolController {
         try (Stream<Path> stream = Files.list(saveDir)) {
             stream.filter(Files::isRegularFile).forEach(p -> {
                 String name = p.getFileName().toString();
-                if (!name.toLowerCase(Locale.ROOT).endsWith(".mp4")) {
-                    return;
-                }
                 java.util.regex.Matcher m = FILE_ID_PATTERN.matcher(name);
-                while (m.find()) {
+                if (m.find()) {
                     ids.add(m.group(1));
                 }
             });
@@ -589,6 +740,7 @@ public class TikTokToolController {
         }
         String cleanId = videoId.trim();
         Path historyFile = saveDir.resolve(DOWNLOAD_HISTORY_FILE);
+        boolean interrupted = Thread.interrupted();
         try {
             java.util.Set<String> existing = new java.util.LinkedHashSet<>();
             if (Files.isRegularFile(historyFile)) {
@@ -600,15 +752,21 @@ public class TikTokToolController {
                 }
             }
             if (!existing.contains(cleanId)) {
+                boolean prependNewline = needsLeadingNewline(historyFile);
+                String entry = (prependNewline ? System.lineSeparator() : "") + cleanId + System.lineSeparator();
                 Files.writeString(
                         historyFile,
-                        cleanId + System.lineSeparator(),
+                        entry,
                         java.nio.charset.StandardCharsets.UTF_8,
                         java.nio.file.StandardOpenOption.CREATE,
                         java.nio.file.StandardOpenOption.APPEND);
             }
         } catch (IOException ex) {
             emitLog(onLog, "[warn] Could not update download history: " + ex.getMessage());
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -635,60 +793,101 @@ public class TikTokToolController {
                 "Starting download..."));
 
         final Path[] discoveredOutput = new Path[1];
+        final java.util.Set<Path> newlyCreatedOutputs =
+                Collections.synchronizedSet(new java.util.LinkedHashSet<Path>());
+        final java.util.Set<Path> preExistingOutputs =
+                Collections.synchronizedSet(new java.util.LinkedHashSet<Path>());
         final List<String> ytDlpLines = Collections.synchronizedList(new ArrayList<String>());
-        ProcessExecutor.ProcessResult result = executor.executeMerged(
-                cmd,
-                new Consumer<String>() {
-                    @Override
-                    public void accept(String line) {
-                        if (line == null) {
-                            return;
-                        }
-                        Optional<ProgressParser.YtDlpProgress> progress = ProgressParser.parseYtDlpProgress(line);
-                        if (progress.isPresent()) {
-                            ProgressParser.YtDlpProgress p = progress.get();
-                            double overall = computeOverallPercent(
-                                    index, total, Stage.DOWNLOADING, p.getPercent(), false);
-                            emitProgress(onProgress, new ProgressUpdate(
-                                    Stage.DOWNLOADING,
-                                    index + 1,
-                                    total,
-                                    p.getPercent(),
-                                    overall,
-                                    video.getTitle(),
-                                    p.getDetail()));
-                        } else {
-                            ytDlpLines.add(line);
-                            emitLog(onLog, line);
-                            Path candidate = tryExtractDestinationPath(line, saveDir);
-                            if (candidate != null) {
-                                discoveredOutput[0] = candidate;
-                            }
+        Consumer<String> lineConsumer = new Consumer<String>() {
+            @Override
+            public void accept(String line) {
+                if (line == null) {
+                    return;
+                }
+                Optional<ProgressParser.YtDlpProgress> progress = ProgressParser.parseYtDlpProgress(line);
+                if (progress.isPresent()) {
+                    ProgressParser.YtDlpProgress p = progress.get();
+                    double overall = computeOverallPercent(
+                            index, total, Stage.DOWNLOADING, p.getPercent(), false);
+                    emitProgress(onProgress, new ProgressUpdate(
+                            Stage.DOWNLOADING,
+                            index + 1,
+                            total,
+                            p.getPercent(),
+                            overall,
+                            video.getTitle(),
+                            p.getDetail()));
+                } else {
+                    ytDlpLines.add(line);
+                    emitLog(onLog, line);
+                    Path candidate = tryExtractDestinationPath(line, saveDir);
+                    if (candidate != null) {
+                        discoveredOutput[0] = candidate;
+                        if (isAlreadyDownloadedLine(line)) {
+                            preExistingOutputs.add(candidate);
+                            newlyCreatedOutputs.remove(candidate);
+                        } else if (!preExistingOutputs.contains(candidate)) {
+                            newlyCreatedOutputs.add(candidate);
                         }
                     }
-                },
-                cancelled);
+                }
+            }
+        };
 
-        if (result.isCancelled() || isCancelled(cancelled)) {
-            emitCancelled(onProgress, index + 1, total, video.getTitle());
-            throw new CancellationException("Download cancelled by user.");
+        boolean directSucceeded = false;
+        try {
+            ProcessExecutor.ProcessResult result = executor.executeMerged(cmd, lineConsumer, cancelled);
+
+            if (result.isCancelled() || isCancelled(cancelled)) {
+                emitCancelled(onProgress, index + 1, total, video.getTitle());
+                throw new CancellationException("Download cancelled by user.");
+            }
+
+            if (result.getExitCode() != 0) {
+                emitLog(onLog, "[Retry] Initial download failed (exit " + result.getExitCode()
+                        + "); retrying with fallback format and retries...");
+                cleanupDirectPartialFiles(newlyCreatedOutputs, onLog);
+                newlyCreatedOutputs.clear();
+                ytDlpLines.clear();
+                discoveredOutput[0] = null;
+                List<String> retryCmd = buildFallbackDownloadCommand(
+                        video.getUrl(), saveDir, CommandBuilder.DEFAULT_OUTPUT_TEMPLATE);
+                emitLog(onLog, "> " + String.join(" ", retryCmd));
+                result = executor.executeMerged(retryCmd, lineConsumer, cancelled);
+                if (result.isCancelled() || isCancelled(cancelled)) {
+                    emitCancelled(onProgress, index + 1, total, video.getTitle());
+                    throw new CancellationException("Download cancelled by user.");
+                }
+                if (result.getExitCode() != 0) {
+                    String errDetail = extractYtDlpError(ytDlpLines);
+                    throw new IOException("yt-dlp download failed (exit code " + result.getExitCode()
+                            + ") for " + video.getTitle() + (errDetail.isEmpty() ? "" : " — " + errDetail));
+                }
+            }
+
+            if (discoveredOutput[0] != null && isAudioOnlyFile(discoveredOutput[0])) {
+                try {
+                    Files.deleteIfExists(discoveredOutput[0]);
+                } catch (IOException ignored) {
+                }
+                throw new IOException("Photo/audio-only TikTok post (no video stream): " + video.getTitle());
+            }
+
+            directSucceeded = true;
+            emitProgress(onProgress, new ProgressUpdate(
+                    Stage.DOWNLOADING,
+                    index + 1,
+                    total,
+                    100.0,
+                    computeOverallPercent(index, total, Stage.DOWNLOADING, 100.0, false),
+                    video.getTitle(),
+                    "Download complete"));
+            return discoveredOutput[0];
+        } finally {
+            if (!directSucceeded) {
+                cleanupDirectPartialFiles(newlyCreatedOutputs, onLog);
+            }
         }
-
-        if (result.getExitCode() != 0) {
-            String errDetail = extractYtDlpError(ytDlpLines);
-            throw new IOException("yt-dlp download failed (exit code " + result.getExitCode()
-                    + ") for " + video.getTitle() + (errDetail.isEmpty() ? "" : " — " + errDetail));
-        }
-
-        emitProgress(onProgress, new ProgressUpdate(
-                Stage.DOWNLOADING,
-                index + 1,
-                total,
-                100.0,
-                computeOverallPercent(index, total, Stage.DOWNLOADING, 100.0, false),
-                video.getTitle(),
-                "Download complete"));
-        return discoveredOutput[0];
     }
 
     private Path downloadAndEditSingle(
@@ -697,6 +896,7 @@ public class TikTokToolController {
             final int total,
             final Path saveDir,
             final VisualEditSettings editSettings,
+            final boolean applyEdits,
             final boolean enableVoiceover,
             final Consumer<ProgressUpdate> onProgress,
             final Consumer<String> onLog,
@@ -789,13 +989,20 @@ public class TikTokToolController {
             }
 
             finalOutput = resolveUniqueEditedOutput(saveDir, video);
+            VisualEditSettings ffmpegSettings = resolveEffectiveFfmpegSettings(editSettings, applyEdits, tempInput);
+            boolean forceEvenDimensions = !applyEdits && ffmpegSettings.isEnabled();
             List<String> ffmpegCmd = CommandBuilder.buildFfmpegCommand(
-                    tempInput, finalOutput, editSettings, voiceoverWav);
+                    tempInput, finalOutput, ffmpegSettings, voiceoverWav, forceEvenDimensions);
             emitLog(onLog, voiceoverWav != null
                     ? "[Step 2] Single-pass FFmpeg edit + voiceover -> " + finalOutput.getFileName()
-                    : "[Step 2] Applying FFmpeg visual edits -> " + finalOutput.getFileName());
-            if (editSettings.isEnabled()) {
-                emitLog(onLog, "Filter chain: " + CommandBuilder.buildFilterChain(editSettings));
+                    : (applyEdits
+                            ? "[Step 2] Applying FFmpeg visual edits -> " + finalOutput.getFileName()
+                            : "[Step 2] Finalizing MP4 (preserving original audio) -> " + finalOutput.getFileName()));
+            if (ffmpegSettings.isEnabled()) {
+                String chain = CommandBuilder.buildFilterChain(ffmpegSettings);
+                if (!chain.isEmpty()) {
+                    emitLog(onLog, "Filter chain: " + chain);
+                }
             }
             emitLog(onLog, "> " + String.join(" ", ffmpegCmd));
 
@@ -868,6 +1075,25 @@ public class TikTokToolController {
         }
     }
 
+    private static VisualEditSettings resolveEffectiveFfmpegSettings(
+            VisualEditSettings editSettings, boolean applyEdits, Path tempInput) {
+        if (applyEdits) {
+            return editSettings;
+        }
+        if (isMp4StreamCopySafe(tempInput)) {
+            return new VisualEditSettings(false, CropRatio.ORIGINAL, 1.0, 0.0, 0.0, 0);
+        }
+        return new VisualEditSettings(true, CropRatio.ORIGINAL, 1.0, 0.0, 0.0, 0);
+    }
+
+    private static boolean isMp4StreamCopySafe(Path file) {
+        if (file == null || file.getFileName() == null) {
+            return true;
+        }
+        String lower = file.getFileName().toString().toLowerCase(Locale.ROOT);
+        return lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".mov");
+    }
+
     private Path generateTempVoiceover(
             VideoMetadata video,
             int index,
@@ -880,20 +1106,14 @@ public class TikTokToolController {
         String text = (video.getTitle() != null && !video.getTitle().trim().isEmpty())
                 ? video.getTitle().trim()
                 : (video.getDescription() != null ? video.getDescription().trim() : "");
-        if (text.isEmpty()) {
+        String cleanedText = sanitizeTtsText(text);
+        if (cleanedText.isEmpty()) {
             emitLog(onLog, "[Voiceover] Skipped (empty title/description); keeping original audio.");
             return null;
         }
 
         Path tempWav = saveDir.resolve(prefix + "voiceover.wav");
-        String cleanedText = text.replace('\r', ' ').replace('\n', ' ').trim();
-        String psText = cleanedText.replace("'", "''");
-        String psOut = tempWav.toAbsolutePath().toString().replace("'", "''");
-        String script = "Add-Type -AssemblyName System.Speech; "
-                + "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                + "$s.SetOutputToWaveFile('" + psOut + "'); "
-                + "$s.Speak('" + psText + "'); "
-                + "$s.Dispose();";
+        String script = buildVoiceoverPowerShellScript(tempWav, cleanedText);
         String encodedScript = java.util.Base64.getEncoder()
                 .encodeToString(script.getBytes(java.nio.charset.StandardCharsets.UTF_16LE));
 
@@ -908,28 +1128,225 @@ public class TikTokToolController {
                 "Generating voiceover..."));
 
         List<String> psCmd = java.util.Arrays.asList("powershell", "-NoProfile", "-EncodedCommand", encodedScript);
-        ProcessExecutor.ProcessResult ttsResult = executor.executeMerged(
-                psCmd,
-                new Consumer<String>() {
-                    @Override
-                    public void accept(String line) {
-                        if (line != null && !line.trim().isEmpty()) {
-                            emitLog(onLog, "[tts] " + line);
+        final ProcessExecutor.ProcessResult ttsResult;
+        try {
+            ttsResult = executor.executeMerged(
+                    psCmd,
+                    new Consumer<String>() {
+                        @Override
+                        public void accept(String line) {
+                            if (line != null && !line.trim().isEmpty()) {
+                                emitLog(onLog, "[tts] " + line);
+                            }
                         }
-                    }
-                },
-                cancelled);
+                    },
+                    cancelled);
+        } catch (IOException ex) {
+            try {
+                Files.deleteIfExists(tempWav);
+            } catch (IOException ignored) {
+            }
+            emitLog(onLog, "[Voiceover] TTS unavailable (" + ex.getMessage() + "); keeping original audio.");
+            return null;
+        }
 
         if (ttsResult.isCancelled() || isCancelled(cancelled)) {
             emitCancelled(onProgress, index + 1, total, video.getTitle());
             throw new CancellationException("Voiceover generation cancelled by user.");
         }
         if (ttsResult.getExitCode() == 0 && Files.isRegularFile(tempWav)) {
-            emitLog(onLog, "[Voiceover] Ready for single-pass FFmpeg merge.");
-            return tempWav;
+            if (hasUsableWavAudio(tempWav)) {
+                emitLog(onLog, "[Voiceover] Ready for single-pass FFmpeg merge.");
+                return tempWav;
+            }
+            try {
+                Files.deleteIfExists(tempWav);
+            } catch (IOException ignored) {
+            }
+            emitLog(onLog, "[Voiceover] TTS produced silent/empty audio (unsupported language/text); keeping original audio.");
+            return null;
+        }
+        try {
+            Files.deleteIfExists(tempWav);
+        } catch (IOException ignored) {
         }
         emitLog(onLog, "[Voiceover] TTS failed (exit " + ttsResult.getExitCode() + "); keeping original audio.");
         return null;
+    }
+
+    static String sanitizeTtsText(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        boolean lastWasSpace = true;
+        int codePoints = 0;
+        int utf8Bytes = 0;
+        for (int i = 0; i < raw.length(); ) {
+            int cp = raw.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp == '\r' || cp == '\n' || cp == '\t' || Character.isWhitespace(cp)) {
+                if (!lastWasSpace) {
+                    if (codePoints + 1 > 2000 || utf8Bytes + 1 > 6000) {
+                        break;
+                    }
+                    sb.append(' ');
+                    lastWasSpace = true;
+                    codePoints++;
+                    utf8Bytes++;
+                }
+            } else if (cp >= 0x20 && cp != 0x7F) {
+                int cpUtf8Len = utf8ByteLength(cp);
+                if (codePoints + 1 > 2000 || utf8Bytes + cpUtf8Len > 6000) {
+                    break;
+                }
+                sb.appendCodePoint(cp);
+                lastWasSpace = false;
+                codePoints++;
+                utf8Bytes += cpUtf8Len;
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static int utf8ByteLength(int codePoint) {
+        if (codePoint <= 0x7F) {
+            return 1;
+        }
+        if (codePoint <= 0x7FF) {
+            return 2;
+        }
+        if (codePoint <= 0xFFFF) {
+            return 3;
+        }
+        return 4;
+    }
+
+    static String buildVoiceoverPowerShellScript(Path tempWav, String spokenText) {
+        String cleaned = sanitizeTtsText(spokenText);
+        String textB64 = java.util.Base64.getEncoder()
+                .encodeToString(cleaned.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String outExpr = buildPsStringExpression(tempWav.toAbsolutePath().toString());
+        return "$ErrorActionPreference = 'Stop'; "
+                + "Add-Type -AssemblyName System.Speech; "
+                + "$s = $null; "
+                + "try { "
+                + "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                + "$t = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + textB64 + "')); "
+                + "$s.SetOutputToWaveFile(" + outExpr + "); "
+                + "$s.Speak($t); "
+                + "} finally { if ($null -ne $s) { $s.Dispose() } }";
+    }
+
+    private static String buildPsStringExpression(String value) {
+        if (containsPowerShellSmartQuote(value)) {
+            String b64 = java.util.Base64.getEncoder()
+                    .encodeToString(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return "[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + b64 + "'))";
+        }
+        return "'" + value.replace("'", "''") + "'";
+    }
+
+    private static boolean containsPowerShellSmartQuote(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\u2018' || c == '\u2019' || c == '\u201A' || c == '\u201B') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean hasUsableWavAudio(Path wavFile) {
+        if (wavFile == null || !Files.isRegularFile(wavFile)) {
+            return false;
+        }
+        try {
+            long fileSize = Files.size(wavFile);
+            if (fileSize <= 0L) {
+                return false;
+            }
+            byte[] header = readPrefixBytes(wavFile, 256);
+            if (header.length >= 12
+                    && header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F'
+                    && header[8] == 'W' && header[9] == 'A' && header[10] == 'V' && header[11] == 'E') {
+                int pos = 12;
+                while (pos + 8 <= header.length) {
+                    boolean isData = header[pos] == 'd' && header[pos + 1] == 'a'
+                            && header[pos + 2] == 't' && header[pos + 3] == 'a';
+                    long chunkSize = ((long) (header[pos + 4] & 0xFF))
+                            | (((long) (header[pos + 5] & 0xFF)) << 8)
+                            | (((long) (header[pos + 6] & 0xFF)) << 16)
+                            | (((long) (header[pos + 7] & 0xFF)) << 24);
+                    if (isData) {
+                        long remainingBytes = fileSize - (pos + 8L);
+                        if (chunkSize <= 0L || remainingBytes <= 0L) {
+                            return false;
+                        }
+                        return hasNonZeroDataBytes(wavFile, pos + 8L, Math.min(chunkSize, remainingBytes));
+                    }
+                    if (chunkSize < 0L || chunkSize > 10_000_000L) {
+                        break;
+                    }
+                    long nextPos = pos + 8L + chunkSize + (chunkSize & 1L);
+                    if (nextPos > header.length) {
+                        return fileSize > 64L;
+                    }
+                    pos = (int) nextPos;
+                }
+                return fileSize > 64L;
+            }
+            return true;
+        } catch (IOException ex) {
+            return false;
+        }
+    }
+
+    private static byte[] readPrefixBytes(Path file, int maxBytes) throws IOException {
+        byte[] buf = new byte[maxBytes];
+        try (java.io.InputStream in = Files.newInputStream(file)) {
+            int total = 0;
+            while (total < maxBytes) {
+                int read = in.read(buf, total, maxBytes - total);
+                if (read < 0) {
+                    break;
+                }
+                total += read;
+            }
+            return total == maxBytes ? buf : java.util.Arrays.copyOf(buf, total);
+        }
+    }
+
+    private static boolean hasNonZeroDataBytes(Path file, long offset, long length) throws IOException {
+        try (java.io.InputStream in = Files.newInputStream(file)) {
+            long toSkip = offset;
+            while (toSkip > 0L) {
+                long skipped = in.skip(toSkip);
+                if (skipped <= 0L) {
+                    if (in.read() < 0) {
+                        return false;
+                    }
+                    toSkip--;
+                } else {
+                    toSkip -= skipped;
+                }
+            }
+            byte[] buf = new byte[8192];
+            long remaining = length;
+            while (remaining > 0L) {
+                int read = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+                if (read < 0) {
+                    break;
+                }
+                for (int i = 0; i < read; i++) {
+                    if (buf[i] != 0) {
+                        return true;
+                    }
+                }
+                remaining -= read;
+            }
+            return false;
+        }
     }
 
     private void handleFfmpegProgressLine(
@@ -946,9 +1363,7 @@ public class TikTokToolController {
         double elapsed = elapsedOpt.getAsDouble();
         double itemPct = ProgressParser.computeFfmpegPercent(elapsed, durationSeconds);
         double overall = computeOverallPercent(index, total, Stage.EDITING, itemPct, true);
-        String detail = itemPct >= 0.0
-                ? String.format(Locale.US, "Elapsed %.1fs", elapsed)
-                : String.format(Locale.US, "Elapsed %.1fs", elapsed);
+        String detail = String.format(Locale.US, "Elapsed %.1fs", elapsed);
         emitProgress(onProgress, new ProgressUpdate(
                 Stage.EDITING,
                 index + 1,
@@ -992,7 +1407,9 @@ public class TikTokToolController {
                 || lower.endsWith(".opus")
                 || lower.endsWith(".ogg")
                 || lower.endsWith(".aac")
-                || lower.endsWith(".wav");
+                || lower.endsWith(".wav")
+                || lower.endsWith(".flac")
+                || lower.endsWith(".weba");
     }
 
     private static String extractYtDlpError(List<String> lines) {
@@ -1021,19 +1438,34 @@ public class TikTokToolController {
         return best.length() > 240 ? best.substring(0, 240) + "..." : best;
     }
 
-    private static Path resolveTempDownloadedFile(Path saveDir, final String prefix) throws IOException {
+    static Path resolveTempDownloadedFile(Path saveDir, final String prefix) throws IOException {
         try (Stream<Path> stream = Files.list(saveDir)) {
-            Optional<Path> found = stream
-                    .filter(Files::isRegularFile)
+            List<Path> candidates = new ArrayList<>();
+            stream.filter(Files::isRegularFile)
                     .filter(p -> {
                         String name = p.getFileName().toString();
                         String lower = name.toLowerCase(Locale.ROOT);
                         return name.startsWith(prefix)
                                 && !lower.endsWith(".part")
-                                && !lower.endsWith(".ytdl");
+                                && !lower.contains(".part-")
+                                && !lower.contains(".part.")
+                                && !lower.endsWith(".ytdl")
+                                && !lower.endsWith(".tmp")
+                                && !lower.equals((prefix + "voiceover.wav").toLowerCase(Locale.ROOT));
                     })
-                    .findFirst();
-            return found.orElse(null);
+                    .forEach(candidates::add);
+            if (candidates.isEmpty()) {
+                return null;
+            }
+            candidates.sort((a, b) -> {
+                boolean aAudio = isAudioOnlyFile(a);
+                boolean bAudio = isAudioOnlyFile(b);
+                if (aAudio != bAudio) {
+                    return aAudio ? 1 : -1;
+                }
+                return a.getFileName().toString().compareTo(b.getFileName().toString());
+            });
+            return candidates.get(0);
         }
     }
 
@@ -1042,7 +1474,6 @@ public class TikTokToolController {
         if (video != null) {
             String title = video.getTitle() != null ? video.getTitle().trim() : "";
             String desc = video.getDescription() != null ? video.getDescription().trim() : "";
-            String tags = video.getHashtags() != null ? String.join(" ", video.getHashtags()).trim() : "";
             StringBuilder sb = new StringBuilder();
             if (!title.isEmpty()) {
                 sb.append(title);
@@ -1051,9 +1482,16 @@ public class TikTokToolController {
                 if (sb.length() > 0) sb.append(' ');
                 sb.append(desc);
             }
-            if (!tags.isEmpty() && !sb.toString().contains(tags)) {
-                if (sb.length() > 0) sb.append(' ');
-                sb.append(tags);
+            if (video.getHashtags() != null) {
+                for (String tag : video.getHashtags()) {
+                    if (tag != null) {
+                        String trimmedTag = tag.trim();
+                        if (!trimmedTag.isEmpty() && sb.indexOf(trimmedTag) < 0) {
+                            if (sb.length() > 0) sb.append(' ');
+                            sb.append(trimmedTag);
+                        }
+                    }
+                }
             }
             nameSource = sb.toString();
         }
@@ -1071,6 +1509,79 @@ public class TikTokToolController {
                 return numbered;
             }
             suffix++;
+        }
+    }
+
+    private static boolean needsLeadingNewline(Path file) throws IOException {
+        if (file == null || !Files.isRegularFile(file) || Files.size(file) == 0L) {
+            return false;
+        }
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file.toFile(), "r")) {
+            long len = raf.length();
+            if (len <= 0L) {
+                return false;
+            }
+            raf.seek(len - 1L);
+            int lastByte = raf.read();
+            return lastByte != '\n' && lastByte != '\r';
+        }
+    }
+
+    private static boolean isAlreadyDownloadedLine(String line) {
+        if (line == null) {
+            return false;
+        }
+        String trimmed = line.trim();
+        return trimmed.startsWith("[download] ") && trimmed.endsWith(" has already been downloaded");
+    }
+
+    private static void cleanupDirectPartialFiles(java.util.Set<Path> destinations, Consumer<String> onLog) {
+        if (destinations == null || destinations.isEmpty()) {
+            return;
+        }
+        List<Path> snapshot;
+        synchronized (destinations) {
+            snapshot = new ArrayList<>(destinations);
+        }
+        for (Path dest : snapshot) {
+            if (dest == null || dest.getFileName() == null) {
+                continue;
+            }
+            String fileName = dest.getFileName().toString();
+            try {
+                Files.deleteIfExists(dest);
+            } catch (IOException ex) {
+                emitLog(onLog, "[warn] Could not delete incomplete download " + fileName + ": " + ex.getMessage());
+            }
+            try {
+                Files.deleteIfExists(dest.resolveSibling(fileName + ".part"));
+            } catch (IOException ignored) {
+            }
+            try {
+                Files.deleteIfExists(dest.resolveSibling(fileName + ".ytdl"));
+            } catch (IOException ignored) {
+            }
+            Path parent = dest.getParent();
+            if (parent != null && Files.isDirectory(parent)) {
+                final String fragPrefix = fileName + ".part-";
+                final String dotFragPrefix = fileName + ".part.";
+                try (Stream<Path> stream = Files.list(parent)) {
+                    List<Path> fragments = new ArrayList<>();
+                    stream.filter(Files::isRegularFile)
+                            .filter(p -> {
+                                String n = p.getFileName().toString();
+                                return n.startsWith(fragPrefix) || n.startsWith(dotFragPrefix);
+                            })
+                            .forEach(fragments::add);
+                    for (Path frag : fragments) {
+                        try {
+                            Files.deleteIfExists(frag);
+                        } catch (IOException ignored) {
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+            }
         }
     }
 
@@ -1095,11 +1606,26 @@ public class TikTokToolController {
         }
     }
 
-    private static Path tryExtractDestinationPath(String line, Path saveDir) {
+    static Path tryExtractDestinationPath(String line, Path saveDir) {
+        if (line == null) {
+            return null;
+        }
         String trimmed = line.trim();
         String marker = "[download] Destination:";
         if (trimmed.startsWith(marker)) {
             String raw = trimmed.substring(marker.length()).trim();
+            if (!raw.isEmpty()) {
+                try {
+                    return Paths.get(raw);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        String alreadyPrefix = "[download] ";
+        String alreadySuffix = " has already been downloaded";
+        if (trimmed.startsWith(alreadyPrefix) && trimmed.endsWith(alreadySuffix)) {
+            String raw = trimmed.substring(
+                    alreadyPrefix.length(), trimmed.length() - alreadySuffix.length()).trim();
             if (!raw.isEmpty()) {
                 try {
                     return Paths.get(raw);
@@ -1125,11 +1651,30 @@ public class TikTokToolController {
             if (lines.isEmpty()) {
                 return "";
             }
+            String diagnostic = "";
+            for (int i = lines.size() - 1; i >= 0; i--) {
+                String s = lines.get(i).trim();
+                String lower = s.toLowerCase(Locale.ROOT);
+                if (!s.isEmpty()
+                        && !lower.equals("conversion failed!")
+                        && (lower.contains("error")
+                                || lower.contains("not divisible")
+                                || lower.contains("invalid")
+                                || lower.contains("no such")
+                                || lower.contains("permission denied")
+                                || lower.contains("unable to"))) {
+                    diagnostic = s;
+                    break;
+                }
+            }
             int start = Math.max(0, lines.size() - 3);
             List<String> tail = new ArrayList<>();
+            if (!diagnostic.isEmpty()) {
+                tail.add(diagnostic);
+            }
             for (int i = start; i < lines.size(); i++) {
                 String s = lines.get(i).trim();
-                if (!s.isEmpty()) {
+                if (!s.isEmpty() && !s.equals(diagnostic)) {
                     tail.add(s);
                 }
             }

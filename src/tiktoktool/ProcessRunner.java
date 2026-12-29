@@ -29,8 +29,9 @@ import java.util.function.Consumer;
  */
 public class ProcessRunner implements ProcessExecutor {
 
-    private static final long TOOL_CHECK_TIMEOUT_SECONDS = 5L;
+    private static final long TOOL_CHECK_TIMEOUT_SECONDS = 15L;
     private static final long CANCEL_POLL_INTERVAL_MS = 80L;
+    private static final long TERMINATE_WAIT_MS = 500L;
 
     private final Map<Process, AtomicBoolean> activeProcesses = new ConcurrentHashMap<>();
 
@@ -138,24 +139,23 @@ public class ProcessRunner implements ProcessExecutor {
             return new ToolStatus(false, "", "Executable name must not be blank.");
         }
         String exe = resolveExecutable(executable.trim());
-        String lower = exe.toLowerCase(Locale.ROOT);
-        String versionFlag = (lower.equals("ffmpeg") || lower.equals("ffprobe")
-                || lower.endsWith("\\ffmpeg.exe") || lower.endsWith("/ffmpeg")
-                || lower.endsWith("\\ffprobe.exe") || lower.endsWith("/ffprobe"))
-                ? "-version"
-                : "--version";
+        if (Thread.currentThread().isInterrupted()) {
+            return new ToolStatus(false, "", exe + " check interrupted.");
+        }
+        String versionFlag = usesSingleDashVersion(exe) ? "-version" : "--version";
 
         Process process = null;
+        Thread readerThread = null;
         try {
             ProcessBuilder pb = new ProcessBuilder(exe, versionFlag);
             prependLocalBinToPath(pb);
             pb.redirectErrorStream(true);
             process = pb.start();
-            activeProcesses.put(process, new AtomicBoolean(false));
+            closeQuietly(process.getOutputStream());
 
             final List<String> lines = new ArrayList<>();
             final Process procRef = process;
-            Thread readerThread = new Thread(new Runnable() {
+            readerThread = new Thread(new Runnable() {
                 @Override
                 public void run() {
                     drainStream(procRef.getInputStream(), new Consumer<String>() {
@@ -176,7 +176,8 @@ public class ProcessRunner implements ProcessExecutor {
             boolean finished = process.waitFor(TOOL_CHECK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!finished) {
                 terminateProcess(process);
-                readerThread.join(500L);
+                waitForExitQuietly(process, TERMINATE_WAIT_MS);
+                joinQuietly(readerThread, 500L);
                 return new ToolStatus(false, "", exe + " version check timed out.");
             }
 
@@ -206,13 +207,55 @@ public class ProcessRunner implements ProcessExecutor {
             Thread.currentThread().interrupt();
             if (process != null) {
                 terminateProcess(process);
+                waitForExitQuietly(process, TERMINATE_WAIT_MS);
             }
+            joinQuietly(readerThread, 500L);
             return new ToolStatus(false, "", exe + " check interrupted.");
-        } finally {
-            if (process != null) {
-                activeProcesses.remove(process);
+        }
+    }
+
+    static boolean usesSingleDashVersion(String exePath) {
+        if (exePath == null) {
+            return false;
+        }
+        int slash = Math.max(exePath.lastIndexOf('/'), exePath.lastIndexOf('\\'));
+        String fileName = (slash >= 0 ? exePath.substring(slash + 1) : exePath).toLowerCase(Locale.ROOT);
+        return fileName.equals("ffmpeg")
+                || fileName.equals("ffmpeg.exe")
+                || fileName.equals("ffprobe")
+                || fileName.equals("ffprobe.exe");
+    }
+
+    static boolean isYtDlpExecutable(String exePath) {
+        if (exePath == null) {
+            return false;
+        }
+        int slash = Math.max(exePath.lastIndexOf('/'), exePath.lastIndexOf('\\'));
+        String fileName = (slash >= 0 ? exePath.substring(slash + 1) : exePath).toLowerCase(Locale.ROOT);
+        return fileName.equals("yt-dlp") || fileName.equals("yt-dlp.exe");
+    }
+
+    static List<String> ensureUtf8OutputArgs(List<String> resolvedCommand) {
+        if (resolvedCommand == null || resolvedCommand.isEmpty()) {
+            return resolvedCommand;
+        }
+        if (!isYtDlpExecutable(resolvedCommand.get(0))) {
+            return resolvedCommand;
+        }
+        for (int i = 1; i < resolvedCommand.size(); i++) {
+            String arg = resolvedCommand.get(i);
+            if ("--encoding".equals(arg) || "--version".equals(arg) || "-h".equals(arg) || "--help".equals(arg)) {
+                return resolvedCommand;
             }
         }
+        List<String> augmented = new ArrayList<>(resolvedCommand.size() + 2);
+        augmented.add(resolvedCommand.get(0));
+        augmented.add("--encoding");
+        augmented.add("utf-8");
+        for (int i = 1; i < resolvedCommand.size(); i++) {
+            augmented.add(resolvedCommand.get(i));
+        }
+        return augmented;
     }
 
     @Override
@@ -252,15 +295,20 @@ public class ProcessRunner implements ProcessExecutor {
         if (isCancelled(cancelled)) {
             return new ProcessResult(-1, true);
         }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("Process execution interrupted before start.");
+        }
 
         List<String> resolvedCommand = new ArrayList<>(command);
         resolvedCommand.set(0, resolveExecutable(resolvedCommand.get(0)));
+        resolvedCommand = ensureUtf8OutputArgs(resolvedCommand);
 
         ProcessBuilder pb = new ProcessBuilder(resolvedCommand);
         prependLocalBinToPath(pb);
         pb.redirectErrorStream(mergeErrorStream);
 
         final Process process = pb.start();
+        closeQuietly(process.getOutputStream());
         final AtomicBoolean cancelFlag = new AtomicBoolean(false);
         activeProcesses.put(process, cancelFlag);
         Thread stdoutThread = startReaderThread(
@@ -289,6 +337,7 @@ public class ProcessRunner implements ProcessExecutor {
             if (cancelFlag.get() || isCancelled(cancelled)) {
                 cancelFlag.set(true);
                 terminateProcess(process);
+                waitForExitQuietly(process, TERMINATE_WAIT_MS);
                 joinQuietly(stdoutThread, 1000L);
                 if (stderrThread != null) {
                     joinQuietly(stderrThread, 1000L);
@@ -306,6 +355,11 @@ public class ProcessRunner implements ProcessExecutor {
         } catch (InterruptedException ex) {
             cancelFlag.set(true);
             terminateProcess(process);
+            waitForExitQuietly(process, TERMINATE_WAIT_MS);
+            joinQuietly(stdoutThread, 500L);
+            if (stderrThread != null) {
+                joinQuietly(stderrThread, 500L);
+            }
             Thread.currentThread().interrupt();
             throw ex;
         } finally {
@@ -353,6 +407,15 @@ public class ProcessRunner implements ProcessExecutor {
             return;
         }
         try {
+            process.descendants().forEach(handle -> {
+                try {
+                    handle.destroyForcibly();
+                } catch (Exception ignored) {
+                }
+            });
+        } catch (Exception ignored) {
+        }
+        try {
             process.destroy();
         } catch (Exception ignored) {
         }
@@ -365,6 +428,34 @@ public class ProcessRunner implements ProcessExecutor {
         closeQuietly(process.getOutputStream());
     }
 
+    private static void waitForExitQuietly(Process process, long timeoutMs) {
+        if (process == null || timeoutMs <= 0L) {
+            return;
+        }
+        boolean interrupted = Thread.interrupted();
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        try {
+            while (true) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    return;
+                }
+                try {
+                    if (process.waitFor(remainingNanos, TimeUnit.NANOSECONDS)) {
+                        return;
+                    }
+                    return;
+                } catch (InterruptedException ex) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     private static void closeQuietly(java.io.Closeable closeable) {
         if (closeable != null) {
             try {
@@ -375,13 +466,27 @@ public class ProcessRunner implements ProcessExecutor {
     }
 
     private static void joinQuietly(Thread thread, long timeoutMs) {
-        if (thread == null) {
+        if (thread == null || timeoutMs <= 0L) {
             return;
         }
+        boolean interrupted = Thread.interrupted();
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         try {
-            thread.join(timeoutMs);
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
+            while (thread.isAlive()) {
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+                if (remainingMs <= 0L) {
+                    return;
+                }
+                try {
+                    thread.join(remainingMs);
+                } catch (InterruptedException ex) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

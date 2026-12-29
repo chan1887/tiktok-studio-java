@@ -26,6 +26,7 @@ import javax.swing.event.ListSelectionListener;
 import javax.swing.event.TableModelEvent;
 import javax.swing.event.TableModelListener;
 import javax.swing.table.TableColumnModel;
+import javax.swing.table.TableRowSorter;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Cursor;
@@ -61,6 +62,8 @@ import java.util.function.Consumer;
  * with real-time animated progress.
  */
 public class TikTokStudioApp extends JFrame {
+
+    private static final long serialVersionUID = 1L;
 
     private static final String EMPTY_DETAIL_TEXT =
             "Fetch a TikTok profile or video URL above, then click any row in the table to inspect its full details.";
@@ -108,10 +111,15 @@ public class TikTokStudioApp extends JFrame {
             new Color(27, 117, 65),
             new Color(21, 95, 52));
 
+    private final Object workerThreadLock = new Object();
+    private final AtomicBoolean toolCheckCancelFlag = new AtomicBoolean(false);
     private AtomicBoolean activeCancelFlag = new AtomicBoolean(false);
+    private volatile Thread activeWorkerThread;
+    private volatile Thread toolCheckWorkerThread;
     private SwingWorker<?, ?> activeWorker;
     private SwingWorker<TikTokToolController.ToolCheckResult, Void> toolCheckWorker;
     private boolean busy;
+    private boolean showCompletionDialogs = true;
 
     public TikTokStudioApp() {
         this(new TikTokToolController());
@@ -263,7 +271,12 @@ public class TikTokStudioApp extends JFrame {
         headerBar.add(selectionCountLabel, BorderLayout.EAST);
 
         videoTable.setAutoResizeMode(JTable.AUTO_RESIZE_LAST_COLUMN);
-        videoTable.setAutoCreateRowSorter(true);
+        TableRowSorter<VideoTableModel> sorter = new TableRowSorter<>(tableModel);
+        java.util.Comparator<String> countComparator = TikTokStudioApp::compareFormattedCounts;
+        sorter.setComparator(VideoTableModel.COL_LIKES, countComparator);
+        sorter.setComparator(VideoTableModel.COL_SHARES, countComparator);
+        sorter.setComparator(VideoTableModel.COL_VIEWS, countComparator);
+        videoTable.setRowSorter(sorter);
         videoTable.setFillsViewportHeight(true);
         videoTable.setGridColor(new Color(51, 65, 85));
         videoTable.setRowHeight(26);
@@ -442,15 +455,24 @@ public class TikTokStudioApp extends JFrame {
     }
 
     private void startAsyncToolCheck() {
+        toolCheckCancelFlag.set(false);
         toolCheckWorker = new SwingWorker<TikTokToolController.ToolCheckResult, Void>() {
             @Override
             protected TikTokToolController.ToolCheckResult doInBackground() {
-                return controller.checkTools();
+                registerToolCheckWorkerThread();
+                try {
+                    if (toolCheckCancelFlag.get() || isCancelled()) {
+                        return null;
+                    }
+                    return controller.checkTools();
+                } finally {
+                    unregisterToolCheckWorkerThread();
+                }
             }
 
             @Override
             protected void done() {
-                if (isCancelled()) {
+                if (toolCheckCancelFlag.get() || isCancelled()) {
                     return;
                 }
                 try {
@@ -463,17 +485,17 @@ public class TikTokStudioApp extends JFrame {
                             : "ffmpeg: MISSING (needed only for edits)";
                     toolStatusLabel.setText(ytText + "  |  " + ffText);
                     if (!result.isYtDlpAvailable()) {
-                        toolStatusLabel.setForeground(new Color(185, 28, 28));
+                        toolStatusLabel.setForeground(new Color(248, 113, 113));
                         appendLog("[preflight] " + result.getYtDlpStatus().getErrorMessage());
                     } else if (!result.isFfmpegAvailable()) {
-                        toolStatusLabel.setForeground(new Color(180, 83, 9));
+                        toolStatusLabel.setForeground(new Color(251, 191, 36));
                         appendLog("[preflight] " + result.getFfmpegStatus().getErrorMessage());
                     } else {
-                        toolStatusLabel.setForeground(new Color(22, 101, 52));
+                        toolStatusLabel.setForeground(new Color(74, 222, 128));
                     }
                 } catch (Exception ex) {
                     toolStatusLabel.setText("Tool check failed");
-                    toolStatusLabel.setForeground(new Color(185, 28, 28));
+                    toolStatusLabel.setForeground(new Color(248, 113, 113));
                 }
             }
         };
@@ -534,37 +556,46 @@ public class TikTokStudioApp extends JFrame {
         SwingWorker<List<VideoMetadata>, Object> worker = new SwingWorker<List<VideoMetadata>, Object>() {
             @Override
             protected List<VideoMetadata> doInBackground() throws Exception {
-                return controller.fetchProfile(
-                        rawInput,
-                        maxVideos,
-                        new Consumer<VideoMetadata>() {
-                            @Override
-                            public void accept(VideoMetadata meta) {
-                                publish(meta);
-                            }
-                        },
-                        new Consumer<TikTokToolController.ProgressUpdate>() {
-                            @Override
-                            public void accept(TikTokToolController.ProgressUpdate update) {
-                                publish(update);
-                            }
-                        },
-                        new Consumer<String>() {
-                            @Override
-                            public void accept(String logLine) {
-                                publish(logLine);
-                            }
-                        },
-                        new BooleanSupplier() {
-                            @Override
-                            public boolean getAsBoolean() {
-                                return workerCancelFlag.get() || isCancelled();
-                            }
-                        });
+                BooleanSupplier cancelSupplier = new BooleanSupplier() {
+                    @Override
+                    public boolean getAsBoolean() {
+                        return workerCancelFlag.get() || isCancelled();
+                    }
+                };
+                registerActiveWorkerThread(cancelSupplier);
+                try {
+                    return controller.fetchProfile(
+                            rawInput,
+                            maxVideos,
+                            new Consumer<VideoMetadata>() {
+                                @Override
+                                public void accept(VideoMetadata meta) {
+                                    publish(meta);
+                                }
+                            },
+                            new Consumer<TikTokToolController.ProgressUpdate>() {
+                                @Override
+                                public void accept(TikTokToolController.ProgressUpdate update) {
+                                    publish(update);
+                                }
+                            },
+                            new Consumer<String>() {
+                                @Override
+                                public void accept(String logLine) {
+                                    publish(logLine);
+                                }
+                            },
+                            cancelSupplier);
+                } finally {
+                    unregisterActiveWorkerThread();
+                }
             }
 
             @Override
             protected void process(List<Object> chunks) {
+                if (workerCancelFlag.get() || isCancelled() || activeWorker != this) {
+                    return;
+                }
                 for (Object item : chunks) {
                     if (item instanceof VideoMetadata) {
                         tableModel.addVideo((VideoMetadata) item);
@@ -578,6 +609,10 @@ public class TikTokStudioApp extends JFrame {
 
             @Override
             protected void done() {
+                if (activeWorker != this) {
+                    return;
+                }
+                activeWorker = null;
                 setBusy(false);
                 if (workerCancelFlag.get() || isCancelled()) {
                     progressBar.setProgressState(false, false, 0.0, "Cancelled");
@@ -591,17 +626,13 @@ public class TikTokStudioApp extends JFrame {
                     appendLog("Loaded " + fetched.size() + " video(s).");
                 } catch (Exception ex) {
                     Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-                    if (cause instanceof CancellationException) {
+                    if (cause instanceof CancellationException || cause instanceof InterruptedException) {
                         progressBar.setProgressState(false, false, 0.0, "Cancelled");
                         appendLog("Fetch cancelled.");
                     } else {
                         progressBar.setProgressState(false, false, 0.0, "Fetch failed");
                         appendLog("ERROR: " + cause.getMessage());
-                        JOptionPane.showMessageDialog(
-                                TikTokStudioApp.this,
-                                cause.getMessage(),
-                                "Fetch Failed",
-                                JOptionPane.ERROR_MESSAGE);
+                        showOutcomeDialog(cause.getMessage(), "Fetch Failed", JOptionPane.ERROR_MESSAGE);
                     }
                 }
             }
@@ -714,31 +745,28 @@ public class TikTokStudioApp extends JFrame {
             return;
         }
 
-        final int fetchLimit;
-        try {
-            limitSpinner.commitEdit();
-            fetchLimit = ((Number) limitSpinner.getValue()).intValue();
-        } catch (ParseException ex) {
-            JOptionPane.showMessageDialog(
-                    this,
-                    "Please enter a valid number for Max Videos.",
-                    "Invalid Limit",
-                    JOptionPane.WARNING_MESSAGE);
+        startAllInOneWithLimit(rawInput, saveDir, chosenLimit.intValue());
+    }
+
+    void startAllInOneWithLimit(final String rawInput, final Path saveDir, final int targetCount) {
+        if (busy) {
             return;
         }
 
         final VisualEditSettings settings = editSettingsPanel.getSettings();
         final boolean doNarration = narrationCheckBox.isSelected();
         final boolean skipDownloaded = skipDownloadedCheckBox.isSelected();
+        final boolean trackAttribution = trackAttributionCheckBox.isSelected();
+        final int effectiveFetchLimit = computeAllInOneFetchLimit(targetCount, skipDownloaded);
         final AtomicBoolean workerCancelFlag = new AtomicBoolean(false);
+        final AttributionTracker attributionTracker = new AttributionTracker(saveDir, trackAttribution);
+        final Consumer<VideoMetadata> onVideoSucceeded = attributionTracker.asCallback();
         activeCancelFlag = workerCancelFlag;
 
         tableModel.clear();
         detailArea.setText(EMPTY_DETAIL_TEXT);
         setBusy(true);
         progressBar.setProgressState(true, true, -1.0, "All-in-One: fetching profile...");
-
-        final java.util.List<VideoMetadata> processedVideosRef = new java.util.ArrayList<>();
 
         SwingWorker<TikTokToolController.DownloadSummary, Object> worker =
                 new SwingWorker<TikTokToolController.DownloadSummary, Object>() {
@@ -750,95 +778,127 @@ public class TikTokStudioApp extends JFrame {
                                 return workerCancelFlag.get() || isCancelled();
                             }
                         };
+                        registerActiveWorkerThread(cancelSupplier);
+                        try {
+                            final java.util.Set<String> alreadyDone = skipDownloaded
+                                    ? TikTokToolController.loadDownloadedIds(saveDir)
+                                    : java.util.Collections.<String>emptySet();
+                            final java.util.Set<String> seenWhileFetching = new java.util.LinkedHashSet<>(alreadyDone);
+                            final java.util.concurrent.atomic.AtomicInteger newCountWhileFetching =
+                                    new java.util.concurrent.atomic.AtomicInteger(0);
+                            final AtomicBoolean stopFetchEarly = new AtomicBoolean(false);
 
-                        List<VideoMetadata> fetched = controller.fetchProfile(
-                                rawInput,
-                                fetchLimit,
-                                new Consumer<VideoMetadata>() {
-                                    @Override
-                                    public void accept(VideoMetadata video) {
-                                        publish(video);
-                                    }
-                                },
-                                new Consumer<TikTokToolController.ProgressUpdate>() {
-                                    @Override
-                                    public void accept(TikTokToolController.ProgressUpdate update) {
-                                        if (update.getStage() != TikTokToolController.Stage.COMPLETED) {
+                            List<VideoMetadata> fetched = controller.fetchProfile(
+                                    rawInput,
+                                    effectiveFetchLimit,
+                                    new Consumer<VideoMetadata>() {
+                                        @Override
+                                        public void accept(VideoMetadata video) {
+                                            publish(video);
+                                            if (targetCount > 0) {
+                                                String key = TikTokToolController.buildDedupKey(video);
+                                                boolean isDup = skipDownloaded && !key.isEmpty()
+                                                        && seenWhileFetching.contains(key);
+                                                if (!isDup) {
+                                                    if (skipDownloaded && !key.isEmpty()) {
+                                                        seenWhileFetching.add(key);
+                                                    }
+                                                    if (newCountWhileFetching.incrementAndGet() >= targetCount) {
+                                                        stopFetchEarly.set(true);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    new Consumer<TikTokToolController.ProgressUpdate>() {
+                                        @Override
+                                        public void accept(TikTokToolController.ProgressUpdate update) {
+                                            if (update.getStage() != TikTokToolController.Stage.COMPLETED) {
+                                                publish(update);
+                                            }
+                                        }
+                                    },
+                                    new Consumer<String>() {
+                                        @Override
+                                        public void accept(String logLine) {
+                                            publish(logLine);
+                                        }
+                                    },
+                                    new BooleanSupplier() {
+                                        @Override
+                                        public boolean getAsBoolean() {
+                                            return stopFetchEarly.get();
+                                        }
+                                    },
+                                    cancelSupplier);
+
+                            if (fetched.isEmpty()) {
+                                throw new IllegalStateException("No videos were found for: " + rawInput);
+                            }
+
+                            TikTokToolController.BatchSelection selection =
+                                    TikTokToolController.selectDownloadBatch(
+                                            fetched, alreadyDone, skipDownloaded, targetCount);
+                            int preSkipped = selection.getPreSkippedCount();
+                            List<VideoMetadata> candidates = selection.getCandidates();
+
+                            if (candidates.isEmpty()) {
+                                publish("[All-in-One] All " + fetched.size() + " fetched video(s) were already downloaded.");
+                                return new TikTokToolController.DownloadSummary(
+                                        java.util.Collections.<Path>emptyList(),
+                                        fetched.size(),
+                                        0,
+                                        preSkipped,
+                                        java.util.Collections.<String>emptyList(),
+                                        java.util.Collections.<VideoMetadata>emptyList());
+                            }
+
+                            publish(selection.getSelectedIndices());
+                            publish("[All-in-One] Processing " + candidates.size() + " new video(s)"
+                                    + (preSkipped > 0 ? " (" + preSkipped + " already downloaded skipped)" : "")
+                                    + "...");
+
+                            TikTokToolController.DownloadSummary inner = controller.downloadAndProcess(
+                                    candidates,
+                                    saveDir,
+                                    settings,
+                                    doNarration,
+                                    skipDownloaded,
+                                    onVideoSucceeded,
+                                    new Consumer<TikTokToolController.ProgressUpdate>() {
+                                        @Override
+                                        public void accept(TikTokToolController.ProgressUpdate update) {
                                             publish(update);
                                         }
-                                    }
-                                },
-                                new Consumer<String>() {
-                                    @Override
-                                    public void accept(String logLine) {
-                                        publish(logLine);
-                                    }
-                                },
-                                cancelSupplier);
+                                    },
+                                    new Consumer<String>() {
+                                        @Override
+                                        public void accept(String logLine) {
+                                            publish(logLine);
+                                        }
+                                    },
+                                    cancelSupplier);
 
-                        if (fetched.isEmpty()) {
-                            throw new IllegalStateException("No videos were found for: " + rawInput);
-                        }
-
-                        java.util.Set<String> alreadyDone = skipDownloaded
-                                ? TikTokToolController.loadDownloadedIds(saveDir)
-                                : java.util.Collections.<String>emptySet();
-                        List<Integer> selectedRowIndices = new java.util.ArrayList<>();
-                        List<VideoMetadata> candidates = new java.util.ArrayList<>();
-                        int preSkipped = 0;
-                        for (int idx = 0; idx < fetched.size(); idx++) {
-                            VideoMetadata item = fetched.get(idx);
-                            String key = TikTokToolController.buildDedupKey(item);
-                            if (skipDownloaded && !key.isEmpty() && alreadyDone.contains(key)) {
-                                preSkipped++;
-                                continue;
+                            if (preSkipped <= 0) {
+                                return inner;
                             }
-                            candidates.add(item);
-                            selectedRowIndices.add(Integer.valueOf(idx));
-                            if (chosenLimit.intValue() > 0 && candidates.size() >= chosenLimit.intValue()) {
-                                break;
-                            }
-                        }
-
-                        if (candidates.isEmpty()) {
-                            publish("[All-in-One] All " + fetched.size() + " fetched video(s) were already downloaded.");
                             return new TikTokToolController.DownloadSummary(
-                                    java.util.Collections.<Path>emptyList(),
-                                    fetched.size(),
-                                    0,
-                                    preSkipped,
-                                    java.util.Collections.<String>emptyList());
+                                    inner.getOutputFiles(),
+                                    inner.getTotalAttempted() + preSkipped,
+                                    inner.getFailedCount(),
+                                    inner.getSkippedDuplicateCount() + preSkipped,
+                                    inner.getFailureDetails(),
+                                    inner.getSucceededVideos());
+                        } finally {
+                            unregisterActiveWorkerThread();
                         }
-
-                        processedVideosRef.addAll(candidates);
-                        publish(selectedRowIndices);
-                        publish("[All-in-One] Processing " + candidates.size() + " new video(s)"
-                                + (preSkipped > 0 ? " (" + preSkipped + " already downloaded skipped)" : "")
-                                + "...");
-
-                        return controller.downloadAndProcess(
-                                candidates,
-                                saveDir,
-                                settings,
-                                doNarration,
-                                skipDownloaded,
-                                new Consumer<TikTokToolController.ProgressUpdate>() {
-                                    @Override
-                                    public void accept(TikTokToolController.ProgressUpdate update) {
-                                        publish(update);
-                                    }
-                                },
-                                new Consumer<String>() {
-                                    @Override
-                                    public void accept(String logLine) {
-                                        publish(logLine);
-                                    }
-                                },
-                                cancelSupplier);
                     }
 
                     @Override
                     protected void process(List<Object> chunks) {
+                        if (workerCancelFlag.get() || isCancelled() || activeWorker != this) {
+                            return;
+                        }
                         for (Object item : chunks) {
                             if (item instanceof VideoMetadata) {
                                 tableModel.addVideo((VideoMetadata) item);
@@ -861,10 +921,15 @@ public class TikTokStudioApp extends JFrame {
 
                     @Override
                     protected void done() {
+                        if (activeWorker != this) {
+                            return;
+                        }
+                        activeWorker = null;
                         setBusy(false);
                         if (workerCancelFlag.get() || isCancelled()) {
                             progressBar.setProgressState(false, false, 0.0, "Cancelled");
                             appendLog("All-in-One operation cancelled.");
+                            reportAttributionOutcome(attributionTracker);
                             return;
                         }
                         try {
@@ -875,30 +940,28 @@ public class TikTokStudioApp extends JFrame {
                             String doneMsg = formatCompletionSummary(succeeded, summary.getTotalAttempted(), dupes, failed);
                             progressBar.setProgressState(false, false, 100.0, doneMsg);
                             appendLog("All-in-One complete! " + doneMsg + " -> " + saveDir);
-                            if (failed > 0) {
+                            if (failed > 0 || attributionTracker.getFailedCount() > 0) {
                                 rightTabs.setSelectedIndex(1);
                             }
-                            if (trackAttributionCheckBox.isSelected() && !processedVideosRef.isEmpty()) {
-                                writeAttributionLog(saveDir, processedVideosRef);
-                            }
-                            JOptionPane.showMessageDialog(
-                                    TikTokStudioApp.this,
+                            reportAttributionOutcome(attributionTracker);
+                            showOutcomeDialog(
                                     doneMsg + "\nSave folder: " + saveDir
-                                            + (failed > 0
+                                            + (failed > 0 || attributionTracker.getFailedCount() > 0
                                                     ? "\n\nCheck the Activity Log tab for failed item details."
                                                     : ""),
                                     "All-in-One Complete",
                                     JOptionPane.INFORMATION_MESSAGE);
                         } catch (Exception ex) {
                             Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-                            if (cause instanceof CancellationException) {
+                            if (cause instanceof CancellationException || cause instanceof InterruptedException) {
                                 progressBar.setProgressState(false, false, 0.0, "Cancelled");
                                 appendLog("All-in-One operation cancelled.");
+                                reportAttributionOutcome(attributionTracker);
                             } else {
                                 progressBar.setProgressState(false, false, 0.0, "Error");
                                 appendLog("ERROR: " + cause.getMessage());
-                                JOptionPane.showMessageDialog(
-                                        TikTokStudioApp.this,
+                                reportAttributionOutcome(attributionTracker);
+                                showOutcomeDialog(
                                         cause.getMessage(),
                                         "All-in-One Failed",
                                         JOptionPane.ERROR_MESSAGE);
@@ -915,7 +978,7 @@ public class TikTokStudioApp extends JFrame {
         if (busy) {
             return;
         }
-        final List<VideoMetadata> allSelected = tableModel.getSelectedVideos();
+        final List<VideoMetadata> allSelected = getSelectedVideosInViewOrder();
         if (allSelected.isEmpty()) {
             JOptionPane.showMessageDialog(
                     this,
@@ -925,16 +988,15 @@ public class TikTokStudioApp extends JFrame {
             return;
         }
 
-        final List<VideoMetadata> selectedVideos;
+        final int chosenLimit;
         if (allSelected.size() > 1) {
             Integer chosen = promptVideoLimit(allSelected.size(), "Download Limit");
             if (chosen == null) {
                 return;
             }
-            int limit = chosen.intValue();
-            selectedVideos = allSelected.subList(0, Math.min(limit, allSelected.size()));
+            chosenLimit = chosen.intValue();
         } else {
-            selectedVideos = allSelected;
+            chosenLimit = 0;
         }
 
         String folderText = saveFolderField.getText().trim();
@@ -962,10 +1024,24 @@ public class TikTokStudioApp extends JFrame {
             return;
         }
 
+        startDownloadingWithLimit(allSelected, saveDir, chosenLimit);
+    }
+
+    void startDownloadingWithLimit(
+            final List<VideoMetadata> selectedVideos,
+            final Path saveDir,
+            final int chosenLimit) {
+        if (busy || selectedVideos == null || selectedVideos.isEmpty()) {
+            return;
+        }
+        final List<VideoMetadata> selectedSnapshot = new java.util.ArrayList<>(selectedVideos);
         final VisualEditSettings settings = editSettingsPanel.getSettings();
         final boolean doNarration = narrationCheckBox.isSelected();
         final boolean skipDownloaded = skipDownloadedCheckBox.isSelected();
+        final boolean trackAttribution = trackAttributionCheckBox.isSelected();
         final AtomicBoolean workerCancelFlag = new AtomicBoolean(false);
+        final AttributionTracker attributionTracker = new AttributionTracker(saveDir, trackAttribution);
+        final Consumer<VideoMetadata> onVideoSucceeded = attributionTracker.asCallback();
         activeCancelFlag = workerCancelFlag;
         setBusy(true);
         progressBar.setProgressState(true, true, -1.0, "Preparing download...");
@@ -974,34 +1050,79 @@ public class TikTokStudioApp extends JFrame {
                 new SwingWorker<TikTokToolController.DownloadSummary, Object>() {
                     @Override
                     protected TikTokToolController.DownloadSummary doInBackground() throws Exception {
-                        return controller.downloadAndProcess(
-                                selectedVideos,
-                                saveDir,
-                                settings,
-                                doNarration,
-                                skipDownloaded,
-                                new Consumer<TikTokToolController.ProgressUpdate>() {
-                                    @Override
-                                    public void accept(TikTokToolController.ProgressUpdate update) {
-                                        publish(update);
-                                    }
-                                },
-                                new Consumer<String>() {
-                                    @Override
-                                    public void accept(String logLine) {
-                                        publish(logLine);
-                                    }
-                                },
-                                new BooleanSupplier() {
-                                    @Override
-                                    public boolean getAsBoolean() {
-                                        return workerCancelFlag.get() || isCancelled();
-                                    }
-                                });
+                        BooleanSupplier cancelSupplier = new BooleanSupplier() {
+                            @Override
+                            public boolean getAsBoolean() {
+                                return workerCancelFlag.get() || isCancelled();
+                            }
+                        };
+                        registerActiveWorkerThread(cancelSupplier);
+                        try {
+                            java.util.Set<String> alreadyDone = skipDownloaded
+                                    ? TikTokToolController.loadDownloadedIds(saveDir)
+                                    : java.util.Collections.<String>emptySet();
+                            TikTokToolController.BatchSelection selection =
+                                    TikTokToolController.selectDownloadBatch(
+                                            selectedSnapshot, alreadyDone, skipDownloaded, chosenLimit);
+                            int preSkipped = selection.getPreSkippedCount();
+                            List<VideoMetadata> toProcess = selection.getCandidates();
+
+                            if (toProcess.isEmpty()) {
+                                publish("All " + selectedSnapshot.size() + " selected video(s) were already downloaded.");
+                                return new TikTokToolController.DownloadSummary(
+                                        java.util.Collections.<Path>emptyList(),
+                                        selectedSnapshot.size(),
+                                        0,
+                                        preSkipped,
+                                        java.util.Collections.<String>emptyList(),
+                                        java.util.Collections.<VideoMetadata>emptyList());
+                            }
+                            if (preSkipped > 0) {
+                                publish("Processing " + toProcess.size() + " new video(s) ("
+                                        + preSkipped + " already downloaded skipped)...");
+                            }
+
+                            TikTokToolController.DownloadSummary inner = controller.downloadAndProcess(
+                                    toProcess,
+                                    saveDir,
+                                    settings,
+                                    doNarration,
+                                    skipDownloaded,
+                                    onVideoSucceeded,
+                                    new Consumer<TikTokToolController.ProgressUpdate>() {
+                                        @Override
+                                        public void accept(TikTokToolController.ProgressUpdate update) {
+                                            publish(update);
+                                        }
+                                    },
+                                    new Consumer<String>() {
+                                        @Override
+                                        public void accept(String logLine) {
+                                            publish(logLine);
+                                        }
+                                    },
+                                    cancelSupplier);
+
+                            if (preSkipped <= 0) {
+                                return inner;
+                            }
+                            return new TikTokToolController.DownloadSummary(
+                                    inner.getOutputFiles(),
+                                    inner.getTotalAttempted() + preSkipped,
+                                    inner.getFailedCount(),
+                                    inner.getSkippedDuplicateCount() + preSkipped,
+                                    inner.getFailureDetails(),
+                                    inner.getSucceededVideos());
+                        } finally {
+                            unregisterActiveWorkerThread();
+                        }
                     }
 
                     @Override
                     protected void process(List<Object> chunks) {
+                        if (workerCancelFlag.get() || isCancelled() || activeWorker != this) {
+                            return;
+                        }
                         for (Object item : chunks) {
                             if (item instanceof TikTokToolController.ProgressUpdate) {
                                 applyProgressUpdate((TikTokToolController.ProgressUpdate) item);
@@ -1013,10 +1134,15 @@ public class TikTokStudioApp extends JFrame {
 
                     @Override
                     protected void done() {
+                        if (activeWorker != this) {
+                            return;
+                        }
+                        activeWorker = null;
                         setBusy(false);
                         if (workerCancelFlag.get() || isCancelled()) {
                             progressBar.setProgressState(false, false, 0.0, "Cancelled");
                             appendLog("Operation cancelled.");
+                            reportAttributionOutcome(attributionTracker);
                             return;
                         }
                         try {
@@ -1027,30 +1153,28 @@ public class TikTokStudioApp extends JFrame {
                             String doneMsg = formatCompletionSummary(succeeded, summary.getTotalAttempted(), dupes, failed);
                             progressBar.setProgressState(false, false, 100.0, doneMsg);
                             appendLog("All done! " + doneMsg + " -> " + saveDir);
-                            if (failed > 0) {
+                            if (failed > 0 || attributionTracker.getFailedCount() > 0) {
                                 rightTabs.setSelectedIndex(1);
                             }
-                            if (trackAttributionCheckBox.isSelected() && succeeded > 0) {
-                                writeAttributionLog(saveDir, selectedVideos);
-                            }
-                            JOptionPane.showMessageDialog(
-                                    TikTokStudioApp.this,
+                            reportAttributionOutcome(attributionTracker);
+                            showOutcomeDialog(
                                     doneMsg + "\nSave folder: " + saveDir
-                                            + (failed > 0
+                                            + (failed > 0 || attributionTracker.getFailedCount() > 0
                                                     ? "\n\nCheck the Activity Log tab for failed item details."
                                                     : ""),
                                     "Download Complete",
                                     JOptionPane.INFORMATION_MESSAGE);
                         } catch (Exception ex) {
                             Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-                            if (cause instanceof CancellationException) {
+                            if (cause instanceof CancellationException || cause instanceof InterruptedException) {
                                 progressBar.setProgressState(false, false, 0.0, "Cancelled");
                                 appendLog("Operation cancelled.");
+                                reportAttributionOutcome(attributionTracker);
                             } else {
                                 progressBar.setProgressState(false, false, 0.0, "Error");
                                 appendLog("ERROR: " + cause.getMessage());
-                                JOptionPane.showMessageDialog(
-                                        TikTokStudioApp.this,
+                                reportAttributionOutcome(attributionTracker);
+                                showOutcomeDialog(
                                         cause.getMessage(),
                                         "Processing Failed",
                                         JOptionPane.ERROR_MESSAGE);
@@ -1098,27 +1222,89 @@ public class TikTokStudioApp extends JFrame {
         }
     }
 
+    private void registerToolCheckWorkerThread() {
+        synchronized (workerThreadLock) {
+            Thread.interrupted();
+            if (!toolCheckCancelFlag.get()) {
+                toolCheckWorkerThread = Thread.currentThread();
+            }
+        }
+    }
+
+    private void unregisterToolCheckWorkerThread() {
+        synchronized (workerThreadLock) {
+            if (toolCheckWorkerThread == Thread.currentThread()) {
+                toolCheckWorkerThread = null;
+            }
+            Thread.interrupted();
+        }
+    }
+
+    private void interruptToolCheckWorkerThread() {
+        synchronized (workerThreadLock) {
+            Thread workerThread = toolCheckWorkerThread;
+            if (workerThread != null) {
+                workerThread.interrupt();
+            }
+        }
+    }
+
+    private void registerActiveWorkerThread(BooleanSupplier cancelled) {
+        synchronized (workerThreadLock) {
+            Thread.interrupted();
+            if (cancelled == null || !cancelled.getAsBoolean()) {
+                activeWorkerThread = Thread.currentThread();
+            }
+        }
+    }
+
+    private void unregisterActiveWorkerThread() {
+        synchronized (workerThreadLock) {
+            if (activeWorkerThread == Thread.currentThread()) {
+                activeWorkerThread = null;
+            }
+            Thread.interrupted();
+        }
+    }
+
+    private void interruptActiveWorkerThread() {
+        synchronized (workerThreadLock) {
+            Thread workerThread = activeWorkerThread;
+            if (workerThread != null) {
+                workerThread.interrupt();
+            }
+        }
+    }
+
     private void cancelActiveOperation() {
         activeCancelFlag.set(true);
         cancelButton.setEnabled(false);
+        progressBar.setProgressState(true, true, -1.0, "Cancelling...");
         controller.cancelActiveProcesses();
-        if (activeWorker != null && !activeWorker.isDone()) {
-            activeWorker.cancel(true);
-        }
-        progressBar.stopAnimation();
+        interruptActiveWorkerThread();
     }
 
     public void shutdownAndDispose() {
         activeCancelFlag.set(true);
+        toolCheckCancelFlag.set(true);
+        controller.cancelActiveProcesses();
+        interruptToolCheckWorkerThread();
+        interruptActiveWorkerThread();
         if (toolCheckWorker != null && !toolCheckWorker.isDone()) {
-            toolCheckWorker.cancel(true);
+            toolCheckWorker.cancel(false);
         }
         if (activeWorker != null && !activeWorker.isDone()) {
-            activeWorker.cancel(true);
+            activeWorker.cancel(false);
         }
-        controller.cancelActiveProcesses();
+        activeWorker = null;
         progressBar.stopAnimation();
         dispose();
+    }
+
+    private void showOutcomeDialog(String message, String title, int messageType) {
+        if (showCompletionDialogs) {
+            JOptionPane.showMessageDialog(TikTokStudioApp.this, message, title, messageType);
+        }
     }
 
     private void setBusy(boolean isBusy) {
@@ -1135,6 +1321,9 @@ public class TikTokStudioApp extends JFrame {
         browseFolderButton.setEnabled(!busy);
         selectAllButton.setEnabled(!busy && tableModel.getRowCount() > 0);
         deselectAllButton.setEnabled(!busy && tableModel.getRowCount() > 0);
+        skipDownloadedCheckBox.setEnabled(!busy);
+        narrationCheckBox.setEnabled(!busy);
+        trackAttributionCheckBox.setEnabled(!busy);
         cancelButton.setEnabled(busy);
         downloadButton.setEnabled(!busy && tableModel.getSelectedCount() > 0);
         updateDownloadButtonLabel();
@@ -1147,8 +1336,27 @@ public class TikTokStudioApp extends JFrame {
         updateActionStates();
     }
 
-    private static String formatCompletionSummary(int succeeded, int total, int dupes, int failed) {
-        if (dupes == total) {
+    static int compareFormattedCounts(String a, String b) {
+        return Long.compare(parseFormattedCount(a), parseFormattedCount(b));
+    }
+
+    static long parseFormattedCount(String text) {
+        if (text == null) {
+            return -1L;
+        }
+        String trimmed = text.trim();
+        if (trimmed.isEmpty() || "-".equals(trimmed)) {
+            return -1L;
+        }
+        try {
+            return Long.parseLong(trimmed.replace(",", ""));
+        } catch (NumberFormatException ex) {
+            return -1L;
+        }
+    }
+
+    static String formatCompletionSummary(int succeeded, int total, int dupes, int failed) {
+        if (total > 0 && dupes == total) {
             return "All " + total + " video(s) already downloaded (0 new)";
         }
         if (dupes == 0 && failed == 0) {
@@ -1164,39 +1372,188 @@ public class TikTokStudioApp extends JFrame {
         return "Completed " + succeeded + " of " + total + " video(s) (" + String.join(", ", notes) + ")";
     }
 
-    private void writeAttributionLog(Path saveDir, List<VideoMetadata> videos) {
+    static int computeAllInOneFetchLimit(int targetCount, boolean skipDownloaded) {
+        if (targetCount > 0 && !skipDownloaded && targetCount <= 1000) {
+            return targetCount;
+        }
+        return 0;
+    }
+
+    List<VideoMetadata> getSelectedVideosInViewOrder() {
+        List<VideoMetadata> selected = new java.util.ArrayList<>();
+        int rowCount = videoTable.getRowCount();
+        for (int viewRow = 0; viewRow < rowCount; viewRow++) {
+            int modelRow = videoTable.convertRowIndexToModel(viewRow);
+            if (tableModel.isSelected(modelRow)) {
+                VideoMetadata v = tableModel.getVideoAt(modelRow);
+                if (v != null) {
+                    selected.add(v);
+                }
+            }
+        }
+        return java.util.Collections.unmodifiableList(selected);
+    }
+
+    private static final class AttributionTracker {
+        private final Path saveDir;
+        private final boolean enabled;
+        private final java.util.concurrent.atomic.AtomicInteger loggedCount =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        private final java.util.concurrent.atomic.AtomicInteger failedCount =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        private final java.util.concurrent.atomic.AtomicReference<String> firstError =
+                new java.util.concurrent.atomic.AtomicReference<>();
+
+        AttributionTracker(Path saveDir, boolean enabled) {
+            this.saveDir = saveDir;
+            this.enabled = enabled;
+        }
+
+        Consumer<VideoMetadata> asCallback() {
+            if (!enabled) {
+                return null;
+            }
+            return new Consumer<VideoMetadata>() {
+                @Override
+                public void accept(VideoMetadata video) {
+                    if (video == null) {
+                        return;
+                    }
+                    try {
+                        appendAttributionLog(saveDir, java.util.Collections.singletonList(video));
+                        loggedCount.incrementAndGet();
+                    } catch (Exception ex) {
+                        failedCount.incrementAndGet();
+                        String msg = ex.getMessage() != null ? ex.getMessage() : ex.toString();
+                        firstError.compareAndSet(null, msg);
+                    }
+                }
+            };
+        }
+
+        Path getSaveDir() {
+            return saveDir;
+        }
+
+        int getLoggedCount() {
+            return loggedCount.get();
+        }
+
+        int getFailedCount() {
+            return failedCount.get();
+        }
+
+        String getFirstError() {
+            return firstError.get();
+        }
+    }
+
+    private void reportAttributionOutcome(AttributionTracker tracker) {
+        if (tracker == null) {
+            return;
+        }
+        int logged = tracker.getLoggedCount();
+        if (logged > 0 && tracker.getSaveDir() != null) {
+            appendLog("[Attribution] Logged " + logged + " clip(s) to "
+                    + tracker.getSaveDir().resolve("attribution.csv"));
+        }
+        int failed = tracker.getFailedCount();
+        if (failed > 0) {
+            appendLog("[Attribution] Failed to write attribution.csv for " + failed + " clip(s): "
+                    + tracker.getFirstError());
+        }
+    }
+
+    static Path appendAttributionLog(Path saveDir, List<VideoMetadata> videos) throws java.io.IOException {
+        if (saveDir == null || videos == null || videos.isEmpty()) {
+            return saveDir != null ? saveDir.resolve("attribution.csv") : null;
+        }
         Path csvPath = saveDir.resolve("attribution.csv");
+        String ts = java.time.Instant.now().toString();
+        StringBuilder rows = new StringBuilder();
+        for (VideoMetadata v : videos) {
+            if (v == null) {
+                continue;
+            }
+            String tags = v.getHashtags() != null ? String.join(" ", v.getHashtags()) : "";
+            rows.append(csvEscape(ts)).append(',')
+                .append(csvEscape(v.getTitle())).append(',')
+                .append(csvEscape(v.getUrl())).append(',')
+                .append(csvEscape(tags)).append(',')
+                .append(csvEscape("AUTHORIZED_PENDING_REVIEW"))
+                .append('\n');
+        }
+        if (rows.length() == 0) {
+            return csvPath;
+        }
+        boolean interrupted = Thread.interrupted();
         try {
-            boolean exists = java.nio.file.Files.exists(csvPath);
-            StringBuilder sb = new StringBuilder();
-            if (!exists) {
-                sb.append("timestamp,title,url,hashtags,permission_status\n");
+            boolean writeHeader = !java.nio.file.Files.exists(csvPath) || java.nio.file.Files.size(csvPath) == 0L;
+            boolean prependNewline = false;
+            if (!writeHeader) {
+                try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(csvPath.toFile(), "r")) {
+                    long len = raf.length();
+                    if (len > 0L) {
+                        raf.seek(len - 1L);
+                        int lastByte = raf.read();
+                        if (lastByte != '\n' && lastByte != '\r') {
+                            prependNewline = true;
+                        }
+                    }
+                }
             }
-            String ts = java.time.Instant.now().toString();
-            for (VideoMetadata v : videos) {
-                String tags = v.getHashtags() != null ? String.join(" ", v.getHashtags()) : "";
-                sb.append(csvEscape(ts)).append(',')
-                  .append(csvEscape(v.getTitle())).append(',')
-                  .append(csvEscape(v.getUrl())).append(',')
-                  .append(csvEscape(tags)).append(',')
-                  .append(csvEscape("AUTHORIZED_PENDING_REVIEW"))
-                  .append('\n');
+            StringBuilder sb = new StringBuilder(rows.length() + (writeHeader ? 64 : 1));
+            if (writeHeader) {
+                sb.append('\uFEFF').append("timestamp,title,url,hashtags,permission_status\n");
+            } else if (prependNewline) {
+                sb.append('\n');
             }
+            sb.append(rows);
             java.nio.file.Files.writeString(
                     csvPath,
                     sb.toString(),
                     java.nio.charset.StandardCharsets.UTF_8,
                     java.nio.file.StandardOpenOption.CREATE,
                     java.nio.file.StandardOpenOption.APPEND);
-            appendLog("[Attribution] Logged " + videos.size() + " clip(s) to " + csvPath);
+            return csvPath;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    void writeAttributionLog(Path saveDir, List<VideoMetadata> videos) {
+        if (saveDir == null || videos == null || videos.isEmpty()) {
+            return;
+        }
+        int validCount = 0;
+        for (VideoMetadata v : videos) {
+            if (v != null) {
+                validCount++;
+            }
+        }
+        if (validCount == 0) {
+            return;
+        }
+        try {
+            Path csvPath = appendAttributionLog(saveDir, videos);
+            appendLog("[Attribution] Logged " + validCount + " clip(s) to " + csvPath);
         } catch (Exception ex) {
             appendLog("[Attribution] Failed to write attribution.csv: " + ex.getMessage());
         }
     }
 
-    private static String csvEscape(String value) {
+    static String csvEscape(String value) {
         if (value == null) return "\"\"";
-        return "\"" + value.replace("\"", "\"\"").replace("\r", " ").replace("\n", " ") + "\"";
+        String cleaned = value.replace("\r", " ").replace("\n", " ");
+        if (!cleaned.isEmpty()) {
+            char first = cleaned.charAt(0);
+            if (first == '=' || first == '+' || first == '-' || first == '@' || first == '\t') {
+                cleaned = "'" + cleaned;
+            }
+        }
+        return "\"" + cleaned.replace("\"", "\"\"") + "\"";
     }
 
     private void updateDownloadButtonLabel() {
@@ -1304,11 +1661,32 @@ public class TikTokStudioApp extends JFrame {
         return logArea;
     }
 
+    javax.swing.JCheckBox getTrackAttributionCheckBox() {
+        return trackAttributionCheckBox;
+    }
+
+    javax.swing.JCheckBox getSkipDownloadedCheckBox() {
+        return skipDownloadedCheckBox;
+    }
+
+    javax.swing.JCheckBox getNarrationCheckBox() {
+        return narrationCheckBox;
+    }
+
+    JTabbedPane getRightTabs() {
+        return rightTabs;
+    }
+
+    void setShowCompletionDialogs(boolean showCompletionDialogs) {
+        this.showCompletionDialogs = showCompletionDialogs;
+    }
+
     /**
      * L&F-safe custom-painted accent button so white label text always renders with crisp contrast
      * regardless of native Windows/System Look & Feel button painting.
      */
     private static final class AccentButton extends JButton {
+        private static final long serialVersionUID = 1L;
         private final Color normalColor;
         private final Color hoverColor;
         private final Color pressedColor;

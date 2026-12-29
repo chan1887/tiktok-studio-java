@@ -29,6 +29,8 @@ import java.awt.geom.RoundRectangle2D;
  */
 public class AnimatedProgressBar extends JComponent {
 
+    private static final long serialVersionUID = 1L;
+
     private static final int TIMER_INTERVAL_MS = 33;
     private static final double EASING_FACTOR = 0.25;
     private static final double SNAP_THRESHOLD = 0.15;
@@ -39,7 +41,6 @@ public class AnimatedProgressBar extends JComponent {
 
     private static final Color TRACK_BG = new Color(15, 23, 42);
     private static final Color TRACK_BORDER = new Color(51, 65, 85);
-    private static final Color ACTIVE_BORDER = new Color(56, 189, 248, 180);
     private static final Color FILL_CYAN = new Color(6, 182, 212);
     private static final Color FILL_BLUE = new Color(37, 99, 235);
     private static final Color FILL_MAGENTA = new Color(219, 39, 119);
@@ -76,6 +77,7 @@ public class AnimatedProgressBar extends JComponent {
     }
 
     public void setProgressState(boolean active, boolean indeterminate, double targetPercent, String statusText) {
+        boolean wasActive = this.active;
         this.active = active;
         this.indeterminate = indeterminate || (!active && targetPercent < 0.0) || (active && targetPercent < 0.0);
         this.targetPercent = this.indeterminate ? -1.0 : clampPercent(targetPercent);
@@ -87,6 +89,9 @@ public class AnimatedProgressBar extends JComponent {
             this.displayedPercent = this.targetPercent;
             stopTimerOnly();
         } else {
+            if (!wasActive) {
+                this.displayedPercent = 0.0;
+            }
             if (!timer.isRunning()) {
                 timer.start();
             }

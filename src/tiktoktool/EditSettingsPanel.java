@@ -30,6 +30,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 public class EditSettingsPanel extends JPanel implements Scrollable {
 
+    private static final long serialVersionUID = 1L;
+
     private static final int DEFAULT_SAT_TICK = (int) Math.round(VisualEditSettings.DEFAULT_SATURATION * 100.0);
     private static final int DEFAULT_BRIGHT_TICK = (int) Math.round(VisualEditSettings.DEFAULT_BRIGHTNESS * 100.0);
     private static final int DEFAULT_CONTRAST_TICK = (int) Math.round(VisualEditSettings.DEFAULT_CONTRAST * 100.0);
