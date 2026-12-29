@@ -1,0 +1,22 @@
+# Compiled output
+out/
+*.class
+
+# Large standalone binaries (>100MB GitHub limit) - run install-tools.ps1 to populate bin/
+bin/*.exe
+bin/*.dll
+
+# Runtime / user outputs
+downloads/
+attribution.csv
+*.mp4
+*.wav
+*.tmp
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

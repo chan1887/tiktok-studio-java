@@ -1,0 +1,1282 @@
+package tiktoktool;
+
+import javax.swing.BorderFactory;
+import javax.swing.JButton;
+import javax.swing.JFileChooser;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JSpinner;
+import javax.swing.JSplitPane;
+import javax.swing.JTabbedPane;
+import javax.swing.JTable;
+import javax.swing.JTextArea;
+import javax.swing.JTextField;
+import javax.swing.ListSelectionModel;
+import javax.swing.SpinnerNumberModel;
+import javax.swing.SwingUtilities;
+import javax.swing.SwingWorker;
+import javax.swing.UIManager;
+import javax.swing.border.EmptyBorder;
+import javax.swing.border.TitledBorder;
+import javax.swing.event.ListSelectionEvent;
+import javax.swing.event.ListSelectionListener;
+import javax.swing.event.TableModelEvent;
+import javax.swing.event.TableModelListener;
+import javax.swing.table.TableColumnModel;
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Cursor;
+import java.awt.Dimension;
+import java.awt.FlowLayout;
+import java.awt.Font;
+import java.awt.FontMetrics;
+import java.awt.Graphics;
+import java.awt.Graphics2D;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
+import java.awt.Insets;
+import java.awt.RenderingHints;
+import java.awt.event.ActionEvent;
+import java.awt.event.ActionListener;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
+import java.io.File;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.text.ParseException;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+
+/**
+ * Unified Java 11+ Swing desktop application for fetching TikTok profile videos,
+ * downloading selected videos via yt-dlp, and optionally applying FFmpeg visual edits
+ * with real-time animated progress.
+ */
+public class TikTokStudioApp extends JFrame {
+
+    private static final String EMPTY_DETAIL_TEXT =
+            "Fetch a TikTok profile or video URL above, then click any row in the table to inspect its full details.";
+
+    private final TikTokToolController controller;
+
+    private final JTextField usernameField = new JTextField();
+    private final JSpinner limitSpinner = new JSpinner(new SpinnerNumberModel(0, 0, 1000, 10));
+    private final AccentButton fetchButton = new AccentButton(
+            "Fetch Videos",
+            new Color(0, 118, 204),
+            new Color(0, 100, 178),
+            new Color(0, 84, 150));
+
+    private final JTextField saveFolderField = new JTextField(
+            Paths.get(System.getProperty("user.home"), "Downloads").toString());
+    private final JButton browseFolderButton = new JButton("Browse...");
+    private final JLabel toolStatusLabel = new JLabel("Tools: checking yt-dlp and ffmpeg...");
+
+    private final JButton selectAllButton = new JButton("Select All");
+    private final JButton deselectAllButton = new JButton("Deselect All");
+    private final JLabel selectionCountLabel = new JLabel("0 of 0 selected");
+
+    private final VideoTableModel tableModel = new VideoTableModel();
+    private final JTable videoTable = new JTable(tableModel);
+
+    private final EditSettingsPanel editSettingsPanel = new EditSettingsPanel();
+    private final JTextArea detailArea = new JTextArea(6, 40);
+    private final JTextArea logArea = new JTextArea(8, 40);
+    private final JTabbedPane rightTabs = new JTabbedPane();
+
+    private final AnimatedProgressBar progressBar = new AnimatedProgressBar();
+    private final javax.swing.JCheckBox narrationCheckBox = new javax.swing.JCheckBox("Narration / Original Media", true);
+    private final javax.swing.JCheckBox trackAttributionCheckBox = new javax.swing.JCheckBox("Track Attribution (CSV)", true);
+    private final javax.swing.JCheckBox openMetaSuiteCheckBox = new javax.swing.JCheckBox("Open Meta Business Suite", true);
+    private final JButton metaSuiteButton = new JButton("Meta Suite");
+    private final JButton cancelButton = new JButton("Cancel");
+    private final AccentButton downloadButton = new AccentButton(
+            "Download Selected",
+            new Color(34, 139, 78),
+            new Color(27, 117, 65),
+            new Color(21, 95, 52));
+
+    private AtomicBoolean activeCancelFlag = new AtomicBoolean(false);
+    private SwingWorker<?, ?> activeWorker;
+    private SwingWorker<TikTokToolController.ToolCheckResult, Void> toolCheckWorker;
+    private boolean busy;
+
+    public TikTokStudioApp() {
+        this(new TikTokToolController());
+    }
+
+    public TikTokStudioApp(TikTokToolController controller) {
+        super("TikTok Studio - Profile Fetcher & FFmpeg Editor");
+        if (controller == null) {
+            throw new IllegalArgumentException("controller must not be null.");
+        }
+        this.controller = controller;
+
+        setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        setMinimumSize(new Dimension(1060, 720));
+        setSize(new Dimension(1180, 780));
+        setLocationRelativeTo(null);
+        applyWindowIcon();
+
+        initUI();
+        wireEvents();
+        updateActionStates();
+        startAsyncToolCheck();
+    }
+
+    private void applyWindowIcon() {
+        try {
+            java.net.URL res = TikTokStudioApp.class.getResource("/assets/logo.png");
+            java.awt.image.BufferedImage icon = null;
+            if (res != null) {
+                icon = javax.imageio.ImageIO.read(res);
+            } else {
+                File f = new File("assets", "logo.png");
+                if (f.exists()) {
+                    icon = javax.imageio.ImageIO.read(f);
+                }
+            }
+            if (icon != null) {
+                setIconImage(icon);
+            }
+        } catch (Exception ignored) {
+            // Optional icon; continue without failing startup.
+        }
+    }
+
+    private void initUI() {
+        JPanel root = new JPanel(new BorderLayout(10, 10));
+        root.setBorder(new EmptyBorder(10, 12, 10, 12));
+
+        root.add(buildTopPanel(), BorderLayout.NORTH);
+        root.add(buildCenterSplitPane(), BorderLayout.CENTER);
+        root.add(buildBottomBar(), BorderLayout.SOUTH);
+
+        setContentPane(root);
+    }
+
+    private JPanel buildTopPanel() {
+        JPanel topPanel = new JPanel(new GridBagLayout());
+        topPanel.setBorder(BorderFactory.createCompoundBorder(
+                new TitledBorder("Profile Source & Save Destination"),
+                new EmptyBorder(4, 8, 6, 8)));
+
+        GridBagConstraints g = new GridBagConstraints();
+        g.insets = new Insets(4, 4, 4, 4);
+        g.fill = GridBagConstraints.HORIZONTAL;
+        g.anchor = GridBagConstraints.WEST;
+
+        // Row 0: Username/URL, Max Videos, Fetch button
+        g.gridy = 0;
+        g.gridx = 0;
+        g.weightx = 0.0;
+        topPanel.add(new JLabel("Username / URL:"), g);
+
+        g.gridx = 1;
+        g.weightx = 1.0;
+        usernameField.setToolTipText("Enter a TikTok username (e.g. @tiktok) or a tiktok.com profile/video URL");
+        usernameField.setPreferredSize(new Dimension(260, 28));
+        topPanel.add(usernameField, g);
+
+        JPanel rightFetchControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        rightFetchControls.add(new JLabel("Max Videos:"));
+        limitSpinner.setPreferredSize(new Dimension(72, 28));
+        rightFetchControls.add(limitSpinner);
+        fetchButton.setPreferredSize(new Dimension(136, 30));
+        rightFetchControls.add(fetchButton);
+
+        g.gridx = 2;
+        g.weightx = 0.0;
+        g.fill = GridBagConstraints.NONE;
+        g.anchor = GridBagConstraints.EAST;
+        topPanel.add(rightFetchControls, g);
+
+        // Row 1: Save Folder, Browse button, Tool Status
+        g.gridy = 1;
+        g.gridx = 0;
+        g.weightx = 0.0;
+        g.fill = GridBagConstraints.HORIZONTAL;
+        g.anchor = GridBagConstraints.WEST;
+        topPanel.add(new JLabel("Save Folder:"), g);
+
+        g.gridx = 1;
+        g.weightx = 1.0;
+        saveFolderField.setPreferredSize(new Dimension(260, 28));
+        topPanel.add(saveFolderField, g);
+
+        JPanel rightFolderControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        browseFolderButton.setPreferredSize(new Dimension(92, 28));
+        rightFolderControls.add(browseFolderButton);
+        toolStatusLabel.setFont(toolStatusLabel.getFont().deriveFont(Font.PLAIN, 11.5f));
+        toolStatusLabel.setForeground(new Color(148, 163, 184));
+        rightFolderControls.add(toolStatusLabel);
+
+        g.gridx = 2;
+        g.weightx = 0.0;
+        g.fill = GridBagConstraints.NONE;
+        g.anchor = GridBagConstraints.EAST;
+        topPanel.add(rightFolderControls, g);
+
+        return topPanel;
+    }
+
+    private JSplitPane buildCenterSplitPane() {
+        JPanel tableContainer = buildVideoListPanel();
+        JSplitPane bottomSplit = buildBottomSplitPane();
+
+        JSplitPane verticalSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tableContainer, bottomSplit);
+        verticalSplit.setResizeWeight(0.56);
+        verticalSplit.setContinuousLayout(true);
+        verticalSplit.setBorder(null);
+        return verticalSplit;
+    }
+
+    private JPanel buildVideoListPanel() {
+        JPanel panel = new JPanel(new BorderLayout(6, 6));
+        panel.setBorder(BorderFactory.createCompoundBorder(
+                new TitledBorder("Fetched Videos"),
+                new EmptyBorder(4, 6, 6, 6)));
+
+        JPanel headerBar = new JPanel(new BorderLayout(8, 0));
+        JPanel selectionButtons = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        selectionButtons.add(selectAllButton);
+        selectionButtons.add(deselectAllButton);
+        headerBar.add(selectionButtons, BorderLayout.WEST);
+
+        selectionCountLabel.setFont(selectionCountLabel.getFont().deriveFont(Font.BOLD));
+        selectionCountLabel.setForeground(new Color(125, 211, 252));
+        headerBar.add(selectionCountLabel, BorderLayout.EAST);
+
+        videoTable.setAutoResizeMode(JTable.AUTO_RESIZE_LAST_COLUMN);
+        videoTable.setAutoCreateRowSorter(true);
+        videoTable.setFillsViewportHeight(true);
+        videoTable.setGridColor(new Color(51, 65, 85));
+        videoTable.setRowHeight(26);
+        videoTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        videoTable.getTableHeader().setReorderingAllowed(false);
+
+        TableColumnModel cm = videoTable.getColumnModel();
+        cm.getColumn(VideoTableModel.COL_SELECT).setPreferredWidth(55);
+        cm.getColumn(VideoTableModel.COL_SELECT).setMaxWidth(65);
+        cm.getColumn(VideoTableModel.COL_INDEX).setPreferredWidth(40);
+        cm.getColumn(VideoTableModel.COL_INDEX).setMaxWidth(55);
+        cm.getColumn(VideoTableModel.COL_TITLE).setPreferredWidth(190);
+        cm.getColumn(VideoTableModel.COL_DESCRIPTION).setPreferredWidth(230);
+        cm.getColumn(VideoTableModel.COL_HASHTAGS).setPreferredWidth(160);
+        cm.getColumn(VideoTableModel.COL_LIKES).setPreferredWidth(80);
+        cm.getColumn(VideoTableModel.COL_SHARES).setPreferredWidth(80);
+        cm.getColumn(VideoTableModel.COL_VIEWS).setPreferredWidth(90);
+        cm.getColumn(VideoTableModel.COL_URL).setPreferredWidth(200);
+
+        JScrollPane tableScroll = new JScrollPane(videoTable);
+
+        panel.add(headerBar, BorderLayout.NORTH);
+        panel.add(tableScroll, BorderLayout.CENTER);
+        return panel;
+    }
+
+    private JSplitPane buildBottomSplitPane() {
+        JScrollPane editScroll = new JScrollPane(
+                editSettingsPanel,
+                JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED,
+                JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        editScroll.setBorder(BorderFactory.createEmptyBorder());
+        editScroll.getVerticalScrollBar().setUnitIncrement(16);
+
+        JPanel editContainer = new JPanel(new BorderLayout());
+        editContainer.setBorder(new TitledBorder("FFmpeg Visual Edits (Optional)"));
+        editContainer.add(editScroll, BorderLayout.CENTER);
+        editContainer.setMinimumSize(new Dimension(340, 180));
+
+        detailArea.setEditable(false);
+        detailArea.setLineWrap(true);
+        detailArea.setWrapStyleWord(true);
+        detailArea.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
+        detailArea.setBorder(new EmptyBorder(6, 8, 6, 8));
+        detailArea.setText(EMPTY_DETAIL_TEXT);
+        JScrollPane detailScroll = new JScrollPane(detailArea);
+
+        logArea.setEditable(false);
+        logArea.setLineWrap(true);
+        logArea.setWrapStyleWord(true);
+        logArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        logArea.setBackground(new Color(24, 26, 30));
+        logArea.setForeground(new Color(220, 225, 230));
+        logArea.setCaretColor(Color.WHITE);
+        logArea.setBorder(new EmptyBorder(6, 8, 6, 8));
+        JScrollPane logScroll = new JScrollPane(logArea);
+
+        rightTabs.addTab("Selected Video Details", detailScroll);
+        rightTabs.addTab("Activity Log", logScroll);
+        rightTabs.setMinimumSize(new Dimension(380, 180));
+
+        JSplitPane horizontalSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, editContainer, rightTabs);
+        horizontalSplit.setResizeWeight(0.42);
+        horizontalSplit.setContinuousLayout(true);
+        horizontalSplit.setBorder(null);
+        return horizontalSplit;
+    }
+
+    private JPanel buildBottomBar() {
+        JPanel bottom = new JPanel(new BorderLayout(10, 4));
+        bottom.setBorder(new EmptyBorder(2, 0, 0, 0));
+
+        JPanel workflowBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        workflowBar.add(narrationCheckBox);
+        workflowBar.add(trackAttributionCheckBox);
+        workflowBar.add(openMetaSuiteCheckBox);
+        bottom.add(workflowBar, BorderLayout.NORTH);
+
+        bottom.add(progressBar, BorderLayout.CENTER);
+
+        JPanel actionButtons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        metaSuiteButton.setPreferredSize(new Dimension(108, 32));
+        cancelButton.setPreferredSize(new Dimension(92, 32));
+        cancelButton.setEnabled(false);
+        downloadButton.setPreferredSize(new Dimension(196, 32));
+        actionButtons.add(metaSuiteButton);
+        actionButtons.add(cancelButton);
+        actionButtons.add(downloadButton);
+
+        bottom.add(actionButtons, BorderLayout.EAST);
+        return bottom;
+    }
+
+    private void wireEvents() {
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                shutdownAndDispose();
+            }
+        });
+
+        ActionListener fetchAction = new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                startFetching();
+            }
+        };
+        fetchButton.addActionListener(fetchAction);
+        usernameField.addActionListener(fetchAction);
+
+        browseFolderButton.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                chooseSaveFolder();
+            }
+        });
+
+        selectAllButton.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                tableModel.selectAll();
+                updateSelectionReadout();
+            }
+        });
+
+        deselectAllButton.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                tableModel.deselectAll();
+                updateSelectionReadout();
+            }
+        });
+
+        tableModel.addTableModelListener(new TableModelListener() {
+            @Override
+            public void tableChanged(TableModelEvent e) {
+                updateSelectionReadout();
+            }
+        });
+
+        videoTable.getSelectionModel().addListSelectionListener(new ListSelectionListener() {
+            @Override
+            public void valueChanged(ListSelectionEvent e) {
+                if (!e.getValueIsAdjusting()) {
+                    updateSelectedVideoDetails();
+                }
+            }
+        });
+
+        editSettingsPanel.addSettingsChangeListener(new Runnable() {
+            @Override
+            public void run() {
+                updateDownloadButtonLabel();
+            }
+        });
+
+        cancelButton.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                cancelActiveOperation();
+            }
+        });
+
+        downloadButton.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                startDownloading();
+            }
+        });
+
+        metaSuiteButton.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                openMetaBusinessSuite();
+            }
+        });
+    }
+
+    private void startAsyncToolCheck() {
+        toolCheckWorker = new SwingWorker<TikTokToolController.ToolCheckResult, Void>() {
+            @Override
+            protected TikTokToolController.ToolCheckResult doInBackground() {
+                return controller.checkTools();
+            }
+
+            @Override
+            protected void done() {
+                if (isCancelled()) {
+                    return;
+                }
+                try {
+                    TikTokToolController.ToolCheckResult result = get();
+                    String ytText = result.isYtDlpAvailable()
+                            ? "yt-dlp: OK (" + shortenVersion(result.getYtDlpStatus().getVersionText()) + ")"
+                            : "yt-dlp: MISSING";
+                    String ffText = result.isFfmpegAvailable()
+                            ? "ffmpeg: OK"
+                            : "ffmpeg: MISSING (needed only for edits)";
+                    toolStatusLabel.setText(ytText + "  |  " + ffText);
+                    if (!result.isYtDlpAvailable()) {
+                        toolStatusLabel.setForeground(new Color(185, 28, 28));
+                        appendLog("[preflight] " + result.getYtDlpStatus().getErrorMessage());
+                    } else if (!result.isFfmpegAvailable()) {
+                        toolStatusLabel.setForeground(new Color(180, 83, 9));
+                        appendLog("[preflight] " + result.getFfmpegStatus().getErrorMessage());
+                    } else {
+                        toolStatusLabel.setForeground(new Color(22, 101, 52));
+                    }
+                } catch (Exception ex) {
+                    toolStatusLabel.setText("Tool check failed");
+                    toolStatusLabel.setForeground(new Color(185, 28, 28));
+                }
+            }
+        };
+        toolCheckWorker.execute();
+    }
+
+    private void chooseSaveFolder() {
+        JFileChooser chooser = new JFileChooser(saveFolderField.getText().trim());
+        chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            File selected = chooser.getSelectedFile();
+            if (selected != null) {
+                Path chosenPath = selected.toPath();
+                try {
+                    controller.validateSaveDirectory(chosenPath);
+                    saveFolderField.setText(chosenPath.toString());
+                } catch (Exception ex) {
+                    JOptionPane.showMessageDialog(
+                            this,
+                            ex.getMessage(),
+                            "Invalid Save Folder",
+                            JOptionPane.WARNING_MESSAGE);
+                }
+            }
+        }
+    }
+
+    private void startFetching() {
+        if (busy) {
+            return;
+        }
+        try {
+            limitSpinner.commitEdit();
+        } catch (ParseException ignored) {
+            // Fall back to last valid committed spinner value.
+        }
+
+        final String rawInput = usernameField.getText();
+        try {
+            TikTokMetadataParser.normalizeProfileUrl(rawInput);
+        } catch (IllegalArgumentException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Invalid Input", JOptionPane.WARNING_MESSAGE);
+            usernameField.requestFocusInWindow();
+            return;
+        }
+
+        final int maxVideos = ((Number) limitSpinner.getValue()).intValue();
+        tableModel.clear();
+        detailArea.setText(EMPTY_DETAIL_TEXT);
+        updateSelectionReadout();
+        logArea.setText("");
+
+        final AtomicBoolean workerCancelFlag = new AtomicBoolean(false);
+        activeCancelFlag = workerCancelFlag;
+        setBusy(true);
+        progressBar.setProgressState(true, true, -1.0, "Fetching profile metadata...");
+
+        SwingWorker<List<VideoMetadata>, Object> worker = new SwingWorker<List<VideoMetadata>, Object>() {
+            @Override
+            protected List<VideoMetadata> doInBackground() throws Exception {
+                return controller.fetchProfile(
+                        rawInput,
+                        maxVideos,
+                        new Consumer<VideoMetadata>() {
+                            @Override
+                            public void accept(VideoMetadata meta) {
+                                publish(meta);
+                            }
+                        },
+                        new Consumer<TikTokToolController.ProgressUpdate>() {
+                            @Override
+                            public void accept(TikTokToolController.ProgressUpdate update) {
+                                publish(update);
+                            }
+                        },
+                        new Consumer<String>() {
+                            @Override
+                            public void accept(String logLine) {
+                                publish(logLine);
+                            }
+                        },
+                        new BooleanSupplier() {
+                            @Override
+                            public boolean getAsBoolean() {
+                                return workerCancelFlag.get() || isCancelled();
+                            }
+                        });
+            }
+
+            @Override
+            protected void process(List<Object> chunks) {
+                for (Object item : chunks) {
+                    if (item instanceof VideoMetadata) {
+                        tableModel.addVideo((VideoMetadata) item);
+                    } else if (item instanceof TikTokToolController.ProgressUpdate) {
+                        applyProgressUpdate((TikTokToolController.ProgressUpdate) item);
+                    } else if (item instanceof String) {
+                        appendLog((String) item);
+                    }
+                }
+            }
+
+            @Override
+            protected void done() {
+                setBusy(false);
+                if (workerCancelFlag.get() || isCancelled()) {
+                    progressBar.setProgressState(false, false, 0.0, "Cancelled");
+                    appendLog("Fetch cancelled.");
+                    return;
+                }
+                try {
+                    List<VideoMetadata> fetched = get();
+                    progressBar.setProgressState(
+                            false, false, 100.0, "Loaded " + fetched.size() + " video(s)");
+                    appendLog("Loaded " + fetched.size() + " video(s).");
+                } catch (Exception ex) {
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    if (cause instanceof CancellationException) {
+                        progressBar.setProgressState(false, false, 0.0, "Cancelled");
+                        appendLog("Fetch cancelled.");
+                    } else {
+                        progressBar.setProgressState(false, false, 0.0, "Fetch failed");
+                        appendLog("ERROR: " + cause.getMessage());
+                        JOptionPane.showMessageDialog(
+                                TikTokStudioApp.this,
+                                cause.getMessage(),
+                                "Fetch Failed",
+                                JOptionPane.ERROR_MESSAGE);
+                    }
+                }
+            }
+        };
+
+        activeWorker = worker;
+        worker.execute();
+    }
+
+    private void startDownloading() {
+        if (busy) {
+            return;
+        }
+        final List<VideoMetadata> allSelected = tableModel.getSelectedVideos();
+        if (allSelected.isEmpty()) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Please check at least one video to download.",
+                    "No Videos Selected",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        final List<VideoMetadata> selectedVideos;
+        if (allSelected.size() > 1) {
+            String[] choices = {"10", "20", "50", "All (" + allSelected.size() + ")", "Custom..."};
+            int pick = JOptionPane.showOptionDialog(
+                    this,
+                    "How many videos do you want to download? (" + allSelected.size() + " selected)",
+                    "Download Limit",
+                    JOptionPane.DEFAULT_OPTION,
+                    JOptionPane.QUESTION_MESSAGE,
+                    null,
+                    choices,
+                    choices[0]);
+            if (pick == JOptionPane.CLOSED_OPTION) {
+                return;
+            }
+            int limit = allSelected.size();
+            if (pick == 0) {
+                limit = 10;
+            } else if (pick == 1) {
+                limit = 20;
+            } else if (pick == 2) {
+                limit = 50;
+            } else if (pick == 4) {
+                String input = JOptionPane.showInputDialog(
+                        this,
+                        "Enter number of videos to download (1 - " + allSelected.size() + "):",
+                        String.valueOf(allSelected.size()));
+                if (input == null) {
+                    return;
+                }
+                try {
+                    limit = Integer.parseInt(input.trim());
+                    if (limit < 1) {
+                        throw new NumberFormatException();
+                    }
+                } catch (NumberFormatException ex) {
+                    JOptionPane.showMessageDialog(
+                            this,
+                            "Please enter a valid positive number.",
+                            "Invalid Number",
+                            JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
+            }
+            selectedVideos = allSelected.subList(0, Math.min(limit, allSelected.size()));
+        } else {
+            selectedVideos = allSelected;
+        }
+
+        String folderText = saveFolderField.getText().trim();
+        if (folderText.isEmpty()) {
+            folderText = Paths.get(System.getProperty("user.home"), "Downloads").toString();
+            saveFolderField.setText(folderText);
+        }
+
+        final Path saveDir;
+        try {
+            saveDir = controller.validateSaveDirectory(Paths.get(folderText));
+        } catch (InvalidPathException ex) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Invalid save folder path: " + ex.getMessage(),
+                    "Invalid Save Folder",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    ex.getMessage(),
+                    "Invalid Save Folder",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        final VisualEditSettings settings = editSettingsPanel.getSettings();
+        final boolean doNarration = narrationCheckBox.isSelected();
+        final AtomicBoolean workerCancelFlag = new AtomicBoolean(false);
+        activeCancelFlag = workerCancelFlag;
+        setBusy(true);
+        progressBar.setProgressState(true, true, -1.0, "Preparing download...");
+
+        SwingWorker<TikTokToolController.DownloadSummary, Object> worker =
+                new SwingWorker<TikTokToolController.DownloadSummary, Object>() {
+                    @Override
+                    protected TikTokToolController.DownloadSummary doInBackground() throws Exception {
+                        TikTokToolController.DownloadSummary summary = controller.downloadAndProcess(
+                                selectedVideos,
+                                saveDir,
+                                settings,
+                                new Consumer<TikTokToolController.ProgressUpdate>() {
+                                    @Override
+                                    public void accept(TikTokToolController.ProgressUpdate update) {
+                                        publish(update);
+                                    }
+                                },
+                                new Consumer<String>() {
+                                    @Override
+                                    public void accept(String logLine) {
+                                        publish(logLine);
+                                    }
+                                },
+                                new BooleanSupplier() {
+                                    @Override
+                                    public boolean getAsBoolean() {
+                                        return workerCancelFlag.get() || isCancelled();
+                                    }
+                                });
+
+                        if (doNarration && !workerCancelFlag.get() && !isCancelled()) {
+                            runVoiceoverPipeline(
+                                    saveDir,
+                                    selectedVideos,
+                                    new Consumer<String>() {
+                                        @Override
+                                        public void accept(String logLine) {
+                                            publish(logLine);
+                                        }
+                                    },
+                                    new Consumer<TikTokToolController.ProgressUpdate>() {
+                                        @Override
+                                        public void accept(TikTokToolController.ProgressUpdate update) {
+                                            publish(update);
+                                        }
+                                    },
+                                    new BooleanSupplier() {
+                                        @Override
+                                        public boolean getAsBoolean() {
+                                            return workerCancelFlag.get() || isCancelled();
+                                        }
+                                    });
+                        }
+                        return summary;
+                    }
+
+                    @Override
+                    protected void process(List<Object> chunks) {
+                        for (Object item : chunks) {
+                            if (item instanceof TikTokToolController.ProgressUpdate) {
+                                applyProgressUpdate((TikTokToolController.ProgressUpdate) item);
+                            } else if (item instanceof String) {
+                                appendLog((String) item);
+                            }
+                        }
+                    }
+
+                    @Override
+                    protected void done() {
+                        setBusy(false);
+                        if (workerCancelFlag.get() || isCancelled()) {
+                            progressBar.setProgressState(false, false, 0.0, "Cancelled");
+                            appendLog("Operation cancelled.");
+                            return;
+                        }
+                        try {
+                            TikTokToolController.DownloadSummary summary = get();
+                            progressBar.setProgressState(
+                                    false,
+                                    false,
+                                    100.0,
+                                    "Completed " + summary.getTotalAttempted() + " video(s)");
+                            appendLog("All done! Saved to: " + saveDir);
+                            if (trackAttributionCheckBox.isSelected()) {
+                                writeAttributionLog(saveDir, selectedVideos);
+                            }
+                            if (openMetaSuiteCheckBox.isSelected()) {
+                                openMetaBusinessSuite();
+                            }
+                            JOptionPane.showMessageDialog(
+                                    TikTokStudioApp.this,
+                                    "Completed processing " + summary.getTotalAttempted()
+                                            + " video(s) in:\n" + saveDir,
+                                    "Download Complete",
+                                    JOptionPane.INFORMATION_MESSAGE);
+                        } catch (Exception ex) {
+                            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                            if (cause instanceof CancellationException) {
+                                progressBar.setProgressState(false, false, 0.0, "Cancelled");
+                                appendLog("Operation cancelled.");
+                            } else {
+                                progressBar.setProgressState(false, false, 0.0, "Error");
+                                appendLog("ERROR: " + cause.getMessage());
+                                JOptionPane.showMessageDialog(
+                                        TikTokStudioApp.this,
+                                        cause.getMessage(),
+                                        "Processing Failed",
+                                        JOptionPane.ERROR_MESSAGE);
+                            }
+                        }
+                    }
+                };
+
+        activeWorker = worker;
+        worker.execute();
+    }
+
+    private void applyProgressUpdate(TikTokToolController.ProgressUpdate update) {
+        if (update == null) {
+            return;
+        }
+        TikTokToolController.Stage stage = update.getStage();
+        if (stage == TikTokToolController.Stage.FETCHING) {
+            String text = update.getCurrentItemIndex() > 0
+                    ? "Fetching videos... (" + update.getCurrentItemIndex() + " loaded)"
+                    : "Fetching profile metadata...";
+            progressBar.setProgressState(true, true, -1.0, text);
+        } else if (stage == TikTokToolController.Stage.DOWNLOADING) {
+            String itemPctText = String.format(Locale.US, "%.1f%%", Math.max(0.0, update.getItemPercent()));
+            long overallRounded = Math.round(Math.max(0.0, update.getOverallPercent()));
+            String text = "Downloading (" + update.getCurrentItemIndex() + "/" + update.getTotalItems()
+                    + "): " + itemPctText + "  \u2022  Overall " + overallRounded + "%";
+            progressBar.setProgressState(true, false, update.getOverallPercent(), text);
+        } else if (stage == TikTokToolController.Stage.EDITING) {
+            if (update.getItemPercent() < 0.0) {
+                String text = "FFmpeg Editing (" + update.getCurrentItemIndex() + "/" + update.getTotalItems()
+                        + "): " + update.getDetailText();
+                progressBar.setProgressState(true, true, -1.0, text);
+            } else {
+                String itemPctText = String.format(Locale.US, "%.1f%%", update.getItemPercent());
+                long overallRounded = Math.round(Math.max(0.0, update.getOverallPercent()));
+                String text = "FFmpeg Editing (" + update.getCurrentItemIndex() + "/" + update.getTotalItems()
+                        + "): " + itemPctText + "  \u2022  Overall " + overallRounded + "%";
+                progressBar.setProgressState(true, false, update.getOverallPercent(), text);
+            }
+        } else if (stage == TikTokToolController.Stage.COMPLETED) {
+            progressBar.setProgressState(false, false, 100.0, update.getDetailText());
+        } else if (stage == TikTokToolController.Stage.CANCELLED) {
+            progressBar.setProgressState(false, false, 0.0, "Cancelled");
+        }
+    }
+
+    private void cancelActiveOperation() {
+        activeCancelFlag.set(true);
+        cancelButton.setEnabled(false);
+        controller.cancelActiveProcesses();
+        if (activeWorker != null && !activeWorker.isDone()) {
+            activeWorker.cancel(true);
+        }
+        progressBar.stopAnimation();
+    }
+
+    public void shutdownAndDispose() {
+        activeCancelFlag.set(true);
+        if (toolCheckWorker != null && !toolCheckWorker.isDone()) {
+            toolCheckWorker.cancel(true);
+        }
+        if (activeWorker != null && !activeWorker.isDone()) {
+            activeWorker.cancel(true);
+        }
+        controller.cancelActiveProcesses();
+        progressBar.stopAnimation();
+        dispose();
+    }
+
+    private void setBusy(boolean isBusy) {
+        this.busy = isBusy;
+        updateActionStates();
+    }
+
+    private void updateActionStates() {
+        fetchButton.setEnabled(!busy);
+        usernameField.setEnabled(!busy);
+        limitSpinner.setEnabled(!busy);
+        saveFolderField.setEnabled(!busy);
+        browseFolderButton.setEnabled(!busy);
+        selectAllButton.setEnabled(!busy && tableModel.getRowCount() > 0);
+        deselectAllButton.setEnabled(!busy && tableModel.getRowCount() > 0);
+        cancelButton.setEnabled(busy);
+        downloadButton.setEnabled(!busy && tableModel.getSelectedCount() > 0);
+        updateDownloadButtonLabel();
+    }
+
+    private void updateSelectionReadout() {
+        int selected = tableModel.getSelectedCount();
+        int total = tableModel.getRowCount();
+        selectionCountLabel.setText(selected + " of " + total + " selected");
+        updateActionStates();
+    }
+
+    private void runVoiceoverPipeline(
+            Path saveDir,
+            List<VideoMetadata> videos,
+            Consumer<String> onLog,
+            Consumer<TikTokToolController.ProgressUpdate> onProgress,
+            BooleanSupplier cancelled) {
+        int total = videos.size();
+        for (int i = 0; i < total; i++) {
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                return;
+            }
+            VideoMetadata v = videos.get(i);
+            String text = (v.getTitle() != null && !v.getTitle().trim().isEmpty())
+                    ? v.getTitle().trim()
+                    : (v.getDescription() != null ? v.getDescription().trim() : "");
+            if (text.isEmpty()) {
+                continue;
+            }
+            String baseName = CommandBuilder.sanitizeFilename(v.getTitle(), v.getId());
+            Path wavPath = saveDir.resolve(baseName + "_voiceover.wav");
+            String psText = text.replace("'", "''");
+            String psOut = wavPath.toAbsolutePath().toString().replace("'", "''");
+            String script = "Add-Type -AssemblyName System.Speech; "
+                    + "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    + "$s.SetOutputToWaveFile('" + psOut + "'); "
+                    + "$s.Speak('" + psText + "'); "
+                    + "$s.Dispose();";
+
+            if (onProgress != null) {
+                onProgress.accept(new TikTokToolController.ProgressUpdate(
+                        TikTokToolController.Stage.EDITING,
+                        i + 1,
+                        total,
+                        -1.0,
+                        -1.0,
+                        v.getTitle(),
+                        "Generating voiceover..."));
+            }
+
+            try {
+                Process p = new ProcessBuilder("powershell", "-NoProfile", "-Command", script)
+                        .redirectErrorStream(true)
+                        .start();
+                try (java.io.InputStream is = p.getInputStream()) {
+                    is.readAllBytes();
+                }
+                int exit = p.waitFor();
+                if (cancelled != null && cancelled.getAsBoolean()) {
+                    return;
+                }
+                if (exit == 0) {
+                    if (onLog != null) {
+                        onLog.accept("[Voiceover] Generated: " + wavPath.getFileName());
+                    }
+                    Path videoFile = findDownloadedVideo(saveDir, v);
+                    if (videoFile != null) {
+                        if (onProgress != null) {
+                            onProgress.accept(new TikTokToolController.ProgressUpdate(
+                                    TikTokToolController.Stage.EDITING,
+                                    i + 1,
+                                    total,
+                                    -1.0,
+                                    -1.0,
+                                    v.getTitle(),
+                                    "Merging voiceover..."));
+                        }
+                        Path finalMp4 = saveDir.resolve(baseName + "_final.mp4");
+                        List<String> ffCmd = List.of(
+                                ProcessRunner.resolveExecutable("ffmpeg"), "-y",
+                                "-i", videoFile.toAbsolutePath().toString(),
+                                "-i", wavPath.toAbsolutePath().toString(),
+                                "-map", "0:v:0",
+                                "-map", "1:a:0",
+                                "-c:v", "copy",
+                                "-c:a", "aac",
+                                "-shortest",
+                                finalMp4.toAbsolutePath().toString()
+                        );
+                        ProcessBuilder ffPb = new ProcessBuilder(ffCmd).redirectErrorStream(true);
+                        ProcessRunner.prependLocalBinToPath(ffPb);
+                        Process ff = ffPb.start();
+                        try (java.io.InputStream ffIs = ff.getInputStream()) {
+                            ffIs.readAllBytes();
+                        }
+                        int ffExit = ff.waitFor();
+                        if (onLog != null) {
+                            if (ffExit == 0) {
+                                onLog.accept("[Voiceover] Merged into: " + finalMp4.getFileName());
+                            } else {
+                                onLog.accept("[Voiceover] FFmpeg merge failed (exit " + ffExit + ") for: " + baseName);
+                            }
+                        }
+                    } else if (onLog != null) {
+                        onLog.accept("[Voiceover] Could not find matching .mp4 to merge for: " + baseName);
+                    }
+                } else if (onLog != null) {
+                    onLog.accept("[Voiceover] Failed (exit " + exit + ") for: " + baseName);
+                }
+            } catch (Exception ex) {
+                if (onLog != null) {
+                    onLog.accept("[Voiceover] Error for " + baseName + ": " + ex.getMessage());
+                }
+            }
+        }
+    }
+
+    private Path findDownloadedVideo(Path saveDir, VideoMetadata v) {
+        String id = v.getId() != null ? v.getId().trim() : "";
+        String title = v.getTitle() != null ? v.getTitle().trim() : "";
+        try (java.util.stream.Stream<Path> stream = java.nio.file.Files.list(saveDir)) {
+            Path best = null;
+            for (Path p : stream.toArray(Path[]::new)) {
+                String name = p.getFileName().toString();
+                if (!name.toLowerCase(Locale.ROOT).endsWith(".mp4") || name.endsWith("_final.mp4")) {
+                    continue;
+                }
+                if (!id.isEmpty() && name.contains("[" + id + "]")) {
+                    if (name.endsWith("_edited.mp4")) {
+                        return p;
+                    }
+                    best = p;
+                } else if (best == null && !title.isEmpty() && name.toLowerCase(Locale.ROOT).contains(
+                        CommandBuilder.sanitizeFilename(title, "").toLowerCase(Locale.ROOT))) {
+                    best = p;
+                }
+            }
+            return best;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private void writeAttributionLog(Path saveDir, List<VideoMetadata> videos) {
+        Path csvPath = saveDir.resolve("attribution.csv");
+        try {
+            boolean exists = java.nio.file.Files.exists(csvPath);
+            StringBuilder sb = new StringBuilder();
+            if (!exists) {
+                sb.append("timestamp,title,url,hashtags,permission_status\n");
+            }
+            String ts = java.time.Instant.now().toString();
+            for (VideoMetadata v : videos) {
+                String tags = v.getHashtags() != null ? String.join(" ", v.getHashtags()) : "";
+                sb.append(csvEscape(ts)).append(',')
+                  .append(csvEscape(v.getTitle())).append(',')
+                  .append(csvEscape(v.getUrl())).append(',')
+                  .append(csvEscape(tags)).append(',')
+                  .append(csvEscape("AUTHORIZED_PENDING_REVIEW"))
+                  .append('\n');
+            }
+            java.nio.file.Files.writeString(
+                    csvPath,
+                    sb.toString(),
+                    java.nio.charset.StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND);
+            appendLog("[Attribution] Logged " + videos.size() + " clip(s) to " + csvPath);
+        } catch (Exception ex) {
+            appendLog("[Attribution] Failed to write attribution.csv: " + ex.getMessage());
+        }
+    }
+
+    private static String csvEscape(String value) {
+        if (value == null) return "\"\"";
+        return "\"" + value.replace("\"", "\"\"").replace("\r", " ").replace("\n", " ") + "\"";
+    }
+
+    private void openMetaBusinessSuite() {
+        String url = "https://business.facebook.com/latest/content_calendar";
+        try {
+            if (java.awt.Desktop.isDesktopSupported()
+                    && java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE)) {
+                java.awt.Desktop.getDesktop().browse(new java.net.URI(url));
+                appendLog("[Meta Business Suite] Opened " + url);
+            } else {
+                appendLog("[Meta Business Suite] Open manually: " + url);
+            }
+        } catch (Exception ex) {
+            appendLog("[Meta Business Suite] Could not open browser: " + ex.getMessage());
+        }
+    }
+
+    private void updateDownloadButtonLabel() {
+        if (editSettingsPanel.isEditsEnabled()) {
+            downloadButton.setText("Download & Edit Selected");
+        } else {
+            downloadButton.setText("Download Selected");
+        }
+    }
+
+    private void updateSelectedVideoDetails() {
+        int viewRow = videoTable.getSelectedRow();
+        if (viewRow < 0) {
+            detailArea.setText(EMPTY_DETAIL_TEXT);
+            return;
+        }
+        int modelRow = videoTable.convertRowIndexToModel(viewRow);
+        VideoMetadata v = tableModel.getVideoAt(modelRow);
+        if (v == null) {
+            detailArea.setText(EMPTY_DETAIL_TEXT);
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("Title: ").append(v.getTitle()).append('\n');
+        if (!v.getUploader().isEmpty()) {
+            sb.append("Creator: ").append(v.getUploader()).append('\n');
+        }
+        sb.append("Likes: ").append(VideoMetadata.formatCount(v.getLikes()))
+                .append("  |  Shares: ").append(VideoMetadata.formatCount(v.getShares()))
+                .append("  |  Views: ").append(VideoMetadata.formatCount(v.getViews()));
+        if (v.getDurationSeconds() != null) {
+            sb.append("  |  Duration: ").append(v.getDurationSeconds()).append('s');
+        }
+        sb.append('\n');
+        sb.append("Hashtags: ").append(v.getHashtagsDisplay().isEmpty() ? "(none)" : v.getHashtagsDisplay()).append('\n');
+        sb.append("URL: ").append(v.getUrl()).append("\n\n");
+        sb.append("Description:\n").append(v.getDescription());
+
+        detailArea.setText(sb.toString());
+        detailArea.setCaretPosition(0);
+    }
+
+    private void appendLog(String line) {
+        if (line == null) {
+            return;
+        }
+        logArea.append(line + "\n");
+        logArea.setCaretPosition(logArea.getDocument().getLength());
+    }
+
+    private static String shortenVersion(String raw) {
+        if (raw == null) {
+            return "OK";
+        }
+        String trimmed = raw.trim();
+        return trimmed.length() > 24 ? trimmed.substring(0, 24) : trimmed;
+    }
+
+    // Accessors for testing and inspection
+    public VideoTableModel getTableModel() {
+        return tableModel;
+    }
+
+    public EditSettingsPanel getEditSettingsPanel() {
+        return editSettingsPanel;
+    }
+
+    public AnimatedProgressBar getAnimatedProgressBar() {
+        return progressBar;
+    }
+
+    public JButton getFetchButton() {
+        return fetchButton;
+    }
+
+    public JButton getDownloadButton() {
+        return downloadButton;
+    }
+
+    public JButton getCancelButton() {
+        return cancelButton;
+    }
+
+    public JTextField getUsernameField() {
+        return usernameField;
+    }
+
+    public JTextField getSaveFolderField() {
+        return saveFolderField;
+    }
+
+    public JSpinner getLimitSpinner() {
+        return limitSpinner;
+    }
+
+    public JTable getVideoTable() {
+        return videoTable;
+    }
+
+    public JTextArea getDetailArea() {
+        return detailArea;
+    }
+
+    public JTextArea getLogArea() {
+        return logArea;
+    }
+
+    /**
+     * L&F-safe custom-painted accent button so white label text always renders with crisp contrast
+     * regardless of native Windows/System Look & Feel button painting.
+     */
+    private static final class AccentButton extends JButton {
+        private final Color normalColor;
+        private final Color hoverColor;
+        private final Color pressedColor;
+        private final Color disabledBg = new Color(51, 65, 85);
+        private final Color disabledFg = new Color(148, 163, 184);
+
+        AccentButton(String text, Color normalColor, Color hoverColor, Color pressedColor) {
+            super(text);
+            this.normalColor = normalColor;
+            this.hoverColor = hoverColor;
+            this.pressedColor = pressedColor;
+            setFont(getFont().deriveFont(Font.BOLD));
+            setForeground(Color.WHITE);
+            setContentAreaFilled(false);
+            setBorderPainted(false);
+            setFocusPainted(false);
+            setOpaque(false);
+            setRolloverEnabled(true);
+            setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+
+                Color bg;
+                if (!isEnabled()) {
+                    bg = disabledBg;
+                } else if (getModel().isPressed()) {
+                    bg = pressedColor;
+                } else if (getModel().isRollover()) {
+                    bg = hoverColor;
+                } else {
+                    bg = normalColor;
+                }
+
+                g2.setColor(bg);
+                g2.fillRoundRect(0, 0, getWidth(), getHeight(), 8, 8);
+
+                g2.setFont(getFont());
+                FontMetrics fm = g2.getFontMetrics();
+                String text = getText() == null ? "" : getText();
+                int tx = (getWidth() - fm.stringWidth(text)) / 2;
+                int ty = ((getHeight() - fm.getHeight()) / 2) + fm.getAscent();
+                g2.setColor(isEnabled() ? getForeground() : disabledFg);
+                g2.drawString(text, tx, ty);
+            } finally {
+                g2.dispose();
+            }
+        }
+    }
+
+    static void applyDarkTheme() {
+        try {
+            UIManager.put("control", new Color(30, 41, 59));
+            UIManager.put("info", new Color(30, 41, 59));
+            UIManager.put("nimbusBase", new Color(15, 23, 42));
+            UIManager.put("nimbusBlueGrey", new Color(51, 65, 85));
+            UIManager.put("nimbusLightBackground", new Color(15, 23, 42));
+            UIManager.put("nimbusFocus", new Color(56, 189, 248));
+            UIManager.put("nimbusSelectionBackground", new Color(37, 99, 235));
+            UIManager.put("nimbusSelectedText", Color.WHITE);
+            UIManager.put("text", new Color(226, 232, 240));
+            UIManager.put("nimbusDisabledText", new Color(100, 116, 139));
+            UIManager.put("Table.alternateRowColor", new Color(22, 32, 52));
+            UIManager.put("defaultFont", new Font("Segoe UI", Font.PLAIN, 13));
+            for (UIManager.LookAndFeelInfo info : UIManager.getInstalledLookAndFeels()) {
+                if ("Nimbus".equals(info.getName())) {
+                    UIManager.setLookAndFeel(info.getClassName());
+                    return;
+                }
+            }
+            UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+        } catch (Exception ignored) {
+            // Fall back to default look and feel.
+        }
+    }
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(new Runnable() {
+            @Override
+            public void run() {
+                applyDarkTheme();
+                new TikTokStudioApp().setVisible(true);
+            }
+        });
+    }
+}

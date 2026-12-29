@@ -1,0 +1,800 @@
+package tiktoktool;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
+
+/**
+ * Coordinates preflight checks, profile metadata fetching, video downloading,
+ * optional FFmpeg visual editing, real-time progress reporting, cancellation, and temp cleanup.
+ */
+public class TikTokToolController {
+
+    public enum Stage {
+        FETCHING,
+        DOWNLOADING,
+        EDITING,
+        COMPLETED,
+        CANCELLED
+    }
+
+    public static final class ToolCheckResult {
+        private final ProcessExecutor.ToolStatus ytDlpStatus;
+        private final ProcessExecutor.ToolStatus ffmpegStatus;
+
+        public ToolCheckResult(
+                ProcessExecutor.ToolStatus ytDlpStatus,
+                ProcessExecutor.ToolStatus ffmpegStatus) {
+            this.ytDlpStatus = ytDlpStatus;
+            this.ffmpegStatus = ffmpegStatus;
+        }
+
+        public ProcessExecutor.ToolStatus getYtDlpStatus() {
+            return ytDlpStatus;
+        }
+
+        public ProcessExecutor.ToolStatus getFfmpegStatus() {
+            return ffmpegStatus;
+        }
+
+        public boolean isYtDlpAvailable() {
+            return ytDlpStatus != null && ytDlpStatus.isAvailable();
+        }
+
+        public boolean isFfmpegAvailable() {
+            return ffmpegStatus != null && ffmpegStatus.isAvailable();
+        }
+    }
+
+    public static final class ProgressUpdate {
+        private final Stage stage;
+        private final int currentItemIndex;
+        private final int totalItems;
+        private final double itemPercent;
+        private final double overallPercent;
+        private final String videoTitle;
+        private final String detailText;
+
+        public ProgressUpdate(
+                Stage stage,
+                int currentItemIndex,
+                int totalItems,
+                double itemPercent,
+                double overallPercent,
+                String videoTitle,
+                String detailText) {
+            this.stage = stage == null ? Stage.FETCHING : stage;
+            this.currentItemIndex = currentItemIndex;
+            this.totalItems = totalItems;
+            this.itemPercent = itemPercent;
+            this.overallPercent = overallPercent;
+            this.videoTitle = videoTitle == null ? "" : videoTitle;
+            this.detailText = detailText == null ? "" : detailText;
+        }
+
+        public Stage getStage() {
+            return stage;
+        }
+
+        public int getCurrentItemIndex() {
+            return currentItemIndex;
+        }
+
+        public int getTotalItems() {
+            return totalItems;
+        }
+
+        public double getItemPercent() {
+            return itemPercent;
+        }
+
+        public double getOverallPercent() {
+            return overallPercent;
+        }
+
+        public String getVideoTitle() {
+            return videoTitle;
+        }
+
+        public String getDetailText() {
+            return detailText;
+        }
+
+        @Override
+        public String toString() {
+            return "ProgressUpdate{"
+                    + "stage=" + stage
+                    + ", currentItemIndex=" + currentItemIndex
+                    + ", totalItems=" + totalItems
+                    + ", itemPercent=" + itemPercent
+                    + ", overallPercent=" + overallPercent
+                    + ", videoTitle='" + videoTitle + '\''
+                    + ", detailText='" + detailText + '\''
+                    + '}';
+        }
+    }
+
+    public static final class DownloadSummary {
+        private final List<Path> outputFiles;
+        private final int totalAttempted;
+
+        public DownloadSummary(List<Path> outputFiles, int totalAttempted) {
+            this.outputFiles = outputFiles == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(outputFiles));
+            this.totalAttempted = totalAttempted;
+        }
+
+        public List<Path> getOutputFiles() {
+            return outputFiles;
+        }
+
+        public int getTotalAttempted() {
+            return totalAttempted;
+        }
+    }
+
+    private final ProcessExecutor executor;
+
+    public TikTokToolController() {
+        this(new ProcessRunner());
+    }
+
+    public TikTokToolController(ProcessExecutor executor) {
+        if (executor == null) {
+            throw new IllegalArgumentException("executor must not be null.");
+        }
+        this.executor = executor;
+    }
+
+    public ToolCheckResult checkTools() {
+        ProcessExecutor.ToolStatus ytDlp = executor.checkExecutable("yt-dlp");
+        ProcessExecutor.ToolStatus ffmpeg = executor.checkExecutable("ffmpeg");
+        return new ToolCheckResult(ytDlp, ffmpeg);
+    }
+
+    public void cancelActiveProcesses() {
+        executor.cancelActiveProcesses();
+    }
+
+    public Path validateSaveDirectory(Path saveDir) {
+        if (saveDir == null) {
+            throw new IllegalArgumentException("Please choose a valid save folder.");
+        }
+        if (Files.exists(saveDir)) {
+            if (!Files.isDirectory(saveDir)) {
+                throw new IllegalArgumentException(
+                        "Save folder path points to an existing file instead of a directory: " + saveDir);
+            }
+        } else {
+            try {
+                Files.createDirectories(saveDir);
+            } catch (IOException ex) {
+                throw new IllegalStateException(
+                        "Unable to create save folder: " + saveDir + " (" + ex.getMessage() + ")", ex);
+            }
+        }
+
+        if (!Files.isDirectory(saveDir) || !Files.isWritable(saveDir)) {
+            throw new IllegalArgumentException("Save folder is not writable: " + saveDir);
+        }
+        return saveDir;
+    }
+
+    public static double computeOverallPercent(
+            int zeroBasedIndex,
+            int totalItems,
+            Stage stage,
+            double itemPercent,
+            boolean editsActive) {
+        if (totalItems <= 0 || stage == null || stage == Stage.FETCHING) {
+            return -1.0;
+        }
+        if (stage == Stage.COMPLETED) {
+            return 100.0;
+        }
+        int safeIndex = Math.max(0, Math.min(zeroBasedIndex, totalItems - 1));
+        double safeItem = (Double.isFinite(itemPercent) && itemPercent > 0.0)
+                ? Math.min(100.0, itemPercent)
+                : 0.0;
+
+        double itemFraction;
+        if (!editsActive) {
+            itemFraction = safeItem / 100.0;
+        } else if (stage == Stage.EDITING) {
+            itemFraction = 0.5 + 0.5 * (safeItem / 100.0);
+        } else {
+            itemFraction = 0.5 * (safeItem / 100.0);
+        }
+
+        double overall = ((safeIndex + itemFraction) / totalItems) * 100.0;
+        if (overall < 0.0) {
+            return 0.0;
+        }
+        if (overall > 100.0) {
+            return 100.0;
+        }
+        return overall;
+    }
+
+    public List<VideoMetadata> fetchProfile(
+            String rawInput,
+            int maxVideos,
+            Consumer<VideoMetadata> onVideoFound,
+            Consumer<ProgressUpdate> onProgress,
+            Consumer<String> onLog,
+            BooleanSupplier cancelled) throws IOException, InterruptedException {
+        String profileUrl = TikTokMetadataParser.normalizeProfileUrl(rawInput);
+
+        ProcessExecutor.ToolStatus ytDlpStatus = executor.checkExecutable("yt-dlp");
+        if (!ytDlpStatus.isAvailable()) {
+            throw new IllegalStateException(
+                    "yt-dlp is required to fetch TikTok videos, but it was not found in PATH. "
+                            + ytDlpStatus.getErrorMessage());
+        }
+
+        List<String> cmd = CommandBuilder.buildFetchCommand(profileUrl, maxVideos);
+        emitLog(onLog, "> " + String.join(" ", cmd));
+        emitProgress(onProgress, new ProgressUpdate(
+                Stage.FETCHING,
+                0,
+                maxVideos,
+                -1.0,
+                -1.0,
+                "",
+                "Fetching videos from " + profileUrl + "..."));
+
+        final List<VideoMetadata> results = new ArrayList<>();
+        final AtomicInteger counter = new AtomicInteger(0);
+        final List<String> stderrLines = Collections.synchronizedList(new ArrayList<String>());
+
+        ProcessExecutor.ProcessResult result = executor.executeSplit(
+                cmd,
+                new Consumer<String>() {
+                    @Override
+                    public void accept(String line) {
+                        if (isCancelled(cancelled)) {
+                            return;
+                        }
+                        try {
+                            int nextIndex = counter.get() + 1;
+                            Optional<VideoMetadata> parsed = TikTokMetadataParser.parseJsonLine(line, nextIndex);
+                            if (parsed.isPresent()) {
+                                VideoMetadata meta = parsed.get();
+                                counter.set(nextIndex);
+                                results.add(meta);
+                                if (onVideoFound != null) {
+                                    onVideoFound.accept(meta);
+                                }
+                                emitProgress(onProgress, new ProgressUpdate(
+                                        Stage.FETCHING,
+                                        nextIndex,
+                                        maxVideos,
+                                        -1.0,
+                                        -1.0,
+                                        meta.getTitle(),
+                                        "Loaded " + nextIndex + " video(s)..."));
+                            } else if (line != null && !line.trim().isEmpty()) {
+                                emitLog(onLog, line);
+                            }
+                        } catch (IllegalArgumentException ex) {
+                            emitLog(onLog, "[warn] Skipped malformed JSON line: " + ex.getMessage());
+                        }
+                    }
+                },
+                new Consumer<String>() {
+                    @Override
+                    public void accept(String errLine) {
+                        if (errLine != null && !errLine.trim().isEmpty()) {
+                            stderrLines.add(errLine);
+                            emitLog(onLog, "[yt-dlp] " + errLine);
+                        }
+                    }
+                },
+                cancelled);
+
+        if (result.isCancelled() || isCancelled(cancelled)) {
+            emitProgress(onProgress, new ProgressUpdate(
+                    Stage.CANCELLED,
+                    results.size(),
+                    maxVideos,
+                    0.0,
+                    0.0,
+                    "",
+                    "Fetch cancelled."));
+            throw new CancellationException("Fetch cancelled by user.");
+        }
+
+        if (result.getExitCode() != 0 && results.isEmpty()) {
+            String errSummary = summarizeStderr(stderrLines);
+            throw new IOException("yt-dlp failed to fetch videos (exit code " + result.getExitCode() + ")"
+                    + (errSummary.isEmpty() ? "." : ": " + errSummary));
+        }
+
+        if (results.isEmpty()) {
+            throw new IllegalStateException(
+                    "No videos were found for " + profileUrl
+                            + ". The account may be private, have no public videos, or require an updated yt-dlp.");
+        }
+
+        emitProgress(onProgress, new ProgressUpdate(
+                Stage.COMPLETED,
+                results.size(),
+                results.size(),
+                100.0,
+                100.0,
+                "",
+                "Loaded " + results.size() + " video(s)."));
+        return Collections.unmodifiableList(results);
+    }
+
+    public DownloadSummary downloadAndProcess(
+            List<VideoMetadata> videos,
+            Path saveDir,
+            VisualEditSettings editSettings,
+            Consumer<ProgressUpdate> onProgress,
+            Consumer<String> onLog,
+            BooleanSupplier cancelled) throws IOException, InterruptedException {
+        if (videos == null || videos.isEmpty()) {
+            throw new IllegalArgumentException("Please select at least one video to download.");
+        }
+        Path validatedDir = validateSaveDirectory(saveDir);
+        VisualEditSettings effective = editSettings == null ? VisualEditSettings.defaults() : editSettings;
+        boolean applyEdits = effective.isEnabled() && effective.hasActiveFilters();
+
+        ProcessExecutor.ToolStatus ytDlpStatus = executor.checkExecutable("yt-dlp");
+        if (!ytDlpStatus.isAvailable()) {
+            throw new IllegalStateException(
+                    "yt-dlp is required to download videos, but it was not found in PATH. "
+                            + ytDlpStatus.getErrorMessage());
+        }
+
+        if (applyEdits) {
+            ProcessExecutor.ToolStatus ffmpegStatus = executor.checkExecutable("ffmpeg");
+            if (!ffmpegStatus.isAvailable()) {
+                throw new IllegalStateException(
+                        "FFmpeg is required when visual edits are enabled, but ffmpeg was not found in PATH. "
+                                + ffmpegStatus.getErrorMessage());
+            }
+        }
+
+        int total = videos.size();
+        List<Path> savedFiles = new ArrayList<>();
+
+        for (int i = 0; i < total; i++) {
+            if (isCancelled(cancelled)) {
+                emitCancelled(onProgress, i + 1, total, "");
+                throw new CancellationException("Download cancelled by user.");
+            }
+
+            VideoMetadata video = videos.get(i);
+            if (video == null || video.getUrl().trim().isEmpty()) {
+                throw new IllegalArgumentException("Selected video at index " + (i + 1) + " has no valid URL.");
+            }
+
+            if (!applyEdits) {
+                Path downloaded = downloadDirect(video, i, total, validatedDir, onProgress, onLog, cancelled);
+                if (downloaded != null) {
+                    savedFiles.add(downloaded);
+                }
+            } else {
+                Path edited = downloadAndEditSingle(
+                        video, i, total, validatedDir, effective, onProgress, onLog, cancelled);
+                savedFiles.add(edited);
+            }
+        }
+
+        emitProgress(onProgress, new ProgressUpdate(
+                Stage.COMPLETED,
+                total,
+                total,
+                100.0,
+                100.0,
+                "",
+                "Completed " + total + " video(s)."));
+        return new DownloadSummary(savedFiles, total);
+    }
+
+    private Path downloadDirect(
+            final VideoMetadata video,
+            final int index,
+            final int total,
+            final Path saveDir,
+            final Consumer<ProgressUpdate> onProgress,
+            final Consumer<String> onLog,
+            final BooleanSupplier cancelled) throws IOException, InterruptedException {
+        List<String> cmd = CommandBuilder.buildDownloadCommand(
+                video.getUrl(), saveDir, CommandBuilder.DEFAULT_OUTPUT_TEMPLATE);
+        emitLog(onLog, "=== Video " + (index + 1) + "/" + total + ": " + video.getTitle() + " ===");
+        emitLog(onLog, "> " + String.join(" ", cmd));
+
+        emitProgress(onProgress, new ProgressUpdate(
+                Stage.DOWNLOADING,
+                index + 1,
+                total,
+                0.0,
+                computeOverallPercent(index, total, Stage.DOWNLOADING, 0.0, false),
+                video.getTitle(),
+                "Starting download..."));
+
+        final Path[] discoveredOutput = new Path[1];
+        ProcessExecutor.ProcessResult result = executor.executeMerged(
+                cmd,
+                new Consumer<String>() {
+                    @Override
+                    public void accept(String line) {
+                        if (line == null) {
+                            return;
+                        }
+                        Optional<ProgressParser.YtDlpProgress> progress = ProgressParser.parseYtDlpProgress(line);
+                        if (progress.isPresent()) {
+                            ProgressParser.YtDlpProgress p = progress.get();
+                            double overall = computeOverallPercent(
+                                    index, total, Stage.DOWNLOADING, p.getPercent(), false);
+                            emitProgress(onProgress, new ProgressUpdate(
+                                    Stage.DOWNLOADING,
+                                    index + 1,
+                                    total,
+                                    p.getPercent(),
+                                    overall,
+                                    video.getTitle(),
+                                    p.getDetail()));
+                        } else {
+                            emitLog(onLog, line);
+                            Path candidate = tryExtractDestinationPath(line, saveDir);
+                            if (candidate != null) {
+                                discoveredOutput[0] = candidate;
+                            }
+                        }
+                    }
+                },
+                cancelled);
+
+        if (result.isCancelled() || isCancelled(cancelled)) {
+            emitCancelled(onProgress, index + 1, total, video.getTitle());
+            throw new CancellationException("Download cancelled by user.");
+        }
+
+        if (result.getExitCode() != 0) {
+            throw new IOException("yt-dlp download failed (exit code " + result.getExitCode()
+                    + ") for: " + video.getTitle());
+        }
+
+        emitProgress(onProgress, new ProgressUpdate(
+                Stage.DOWNLOADING,
+                index + 1,
+                total,
+                100.0,
+                computeOverallPercent(index, total, Stage.DOWNLOADING, 100.0, false),
+                video.getTitle(),
+                "Download complete"));
+        return discoveredOutput[0];
+    }
+
+    private Path downloadAndEditSingle(
+            final VideoMetadata video,
+            final int index,
+            final int total,
+            final Path saveDir,
+            final VisualEditSettings editSettings,
+            final Consumer<ProgressUpdate> onProgress,
+            final Consumer<String> onLog,
+            final BooleanSupplier cancelled) throws IOException, InterruptedException {
+        final String prefix = ".tiktok_tmp_" + (index + 1) + "_" + System.currentTimeMillis() + ".";
+        final String tempTemplate = prefix + "%(ext)s";
+        Path finalOutput = null;
+        boolean editSucceeded = false;
+
+        try {
+            List<String> dlCmd = CommandBuilder.buildDownloadCommand(video.getUrl(), saveDir, tempTemplate);
+            emitLog(onLog, "=== Video " + (index + 1) + "/" + total + ": " + video.getTitle() + " ===");
+            emitLog(onLog, "[Step 1/2] Downloading temporary source...");
+            emitLog(onLog, "> " + String.join(" ", dlCmd));
+
+            emitProgress(onProgress, new ProgressUpdate(
+                    Stage.DOWNLOADING,
+                    index + 1,
+                    total,
+                    0.0,
+                    computeOverallPercent(index, total, Stage.DOWNLOADING, 0.0, true),
+                    video.getTitle(),
+                    "Starting download..."));
+
+            ProcessExecutor.ProcessResult dlResult = executor.executeMerged(
+                    dlCmd,
+                    new Consumer<String>() {
+                        @Override
+                        public void accept(String line) {
+                            if (line == null) {
+                                return;
+                            }
+                            Optional<ProgressParser.YtDlpProgress> progress = ProgressParser.parseYtDlpProgress(line);
+                            if (progress.isPresent()) {
+                                ProgressParser.YtDlpProgress p = progress.get();
+                                double overall = computeOverallPercent(
+                                        index, total, Stage.DOWNLOADING, p.getPercent(), true);
+                                emitProgress(onProgress, new ProgressUpdate(
+                                        Stage.DOWNLOADING,
+                                        index + 1,
+                                        total,
+                                        p.getPercent(),
+                                        overall,
+                                        video.getTitle(),
+                                        p.getDetail()));
+                            } else {
+                                emitLog(onLog, line);
+                            }
+                        }
+                    },
+                    cancelled);
+
+            if (dlResult.isCancelled() || isCancelled(cancelled)) {
+                emitCancelled(onProgress, index + 1, total, video.getTitle());
+                throw new CancellationException("Download cancelled by user.");
+            }
+            if (dlResult.getExitCode() != 0) {
+                throw new IOException("yt-dlp download failed (exit code " + dlResult.getExitCode()
+                        + ") for: " + video.getTitle());
+            }
+
+            Path tempInput = resolveTempDownloadedFile(saveDir, prefix);
+            if (tempInput == null) {
+                throw new IOException("Downloaded temporary file was not found in " + saveDir
+                        + " for: " + video.getTitle());
+            }
+
+            finalOutput = resolveUniqueEditedOutput(saveDir, video);
+            List<String> ffmpegCmd = CommandBuilder.buildFfmpegCommand(tempInput, finalOutput, editSettings);
+            emitLog(onLog, "[Step 2/2] Applying FFmpeg visual edits -> " + finalOutput.getFileName());
+            emitLog(onLog, "Filter chain: " + CommandBuilder.buildFilterChain(editSettings));
+            emitLog(onLog, "> " + String.join(" ", ffmpegCmd));
+
+            final Integer durationSeconds = video.getDurationSeconds();
+            double initialEditPct = (durationSeconds != null && durationSeconds > 0) ? 0.0 : -1.0;
+            emitProgress(onProgress, new ProgressUpdate(
+                    Stage.EDITING,
+                    index + 1,
+                    total,
+                    initialEditPct,
+                    computeOverallPercent(index, total, Stage.EDITING, initialEditPct, true),
+                    video.getTitle(),
+                    "Starting FFmpeg..."));
+
+            final List<String> ffmpegStderr = Collections.synchronizedList(new ArrayList<String>());
+            ProcessExecutor.ProcessResult ffResult = executor.executeSplit(
+                    ffmpegCmd,
+                    new Consumer<String>() {
+                        @Override
+                        public void accept(String stdoutLine) {
+                            handleFfmpegProgressLine(
+                                    stdoutLine, durationSeconds, index, total, video.getTitle(), onProgress);
+                        }
+                    },
+                    new Consumer<String>() {
+                        @Override
+                        public void accept(String stderrLine) {
+                            if (stderrLine != null && !stderrLine.trim().isEmpty()) {
+                                ffmpegStderr.add(stderrLine);
+                                handleFfmpegProgressLine(
+                                        stderrLine, durationSeconds, index, total, video.getTitle(), onProgress);
+                                emitLog(onLog, "[ffmpeg] " + stderrLine);
+                            }
+                        }
+                    },
+                    cancelled);
+
+            if (ffResult.isCancelled() || isCancelled(cancelled)) {
+                emitCancelled(onProgress, index + 1, total, video.getTitle());
+                throw new CancellationException("FFmpeg processing cancelled by user.");
+            }
+            if (ffResult.getExitCode() != 0) {
+                String errSummary = summarizeStderr(ffmpegStderr);
+                throw new IOException("FFmpeg failed (exit code " + ffResult.getExitCode() + ") for "
+                        + video.getTitle() + (errSummary.isEmpty() ? "" : ": " + errSummary));
+            }
+
+            editSucceeded = true;
+            emitLog(onLog, "Saved edited video: " + finalOutput);
+            emitProgress(onProgress, new ProgressUpdate(
+                    Stage.EDITING,
+                    index + 1,
+                    total,
+                    100.0,
+                    computeOverallPercent(index, total, Stage.EDITING, 100.0, true),
+                    video.getTitle(),
+                    "Saved " + finalOutput.getFileName()));
+            return finalOutput;
+        } finally {
+            if (!editSucceeded && finalOutput != null) {
+                try {
+                    Files.deleteIfExists(finalOutput);
+                } catch (IOException ignored) {
+                }
+            }
+            cleanupTempFiles(saveDir, prefix, onLog);
+        }
+    }
+
+    private void handleFfmpegProgressLine(
+            String line,
+            Integer durationSeconds,
+            int index,
+            int total,
+            String videoTitle,
+            Consumer<ProgressUpdate> onProgress) {
+        OptionalDouble elapsedOpt = ProgressParser.parseFfmpegElapsedSeconds(line);
+        if (!elapsedOpt.isPresent()) {
+            return;
+        }
+        double elapsed = elapsedOpt.getAsDouble();
+        double itemPct = ProgressParser.computeFfmpegPercent(elapsed, durationSeconds);
+        double overall = computeOverallPercent(index, total, Stage.EDITING, itemPct, true);
+        String detail = itemPct >= 0.0
+                ? String.format(Locale.US, "Elapsed %.1fs", elapsed)
+                : String.format(Locale.US, "Elapsed %.1fs", elapsed);
+        emitProgress(onProgress, new ProgressUpdate(
+                Stage.EDITING,
+                index + 1,
+                total,
+                itemPct,
+                overall,
+                videoTitle,
+                detail));
+    }
+
+    private static Path resolveTempDownloadedFile(Path saveDir, final String prefix) throws IOException {
+        try (Stream<Path> stream = Files.list(saveDir)) {
+            Optional<Path> found = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String name = p.getFileName().toString();
+                        String lower = name.toLowerCase(Locale.ROOT);
+                        return name.startsWith(prefix)
+                                && !lower.endsWith(".part")
+                                && !lower.endsWith(".ytdl");
+                    })
+                    .findFirst();
+            return found.orElse(null);
+        }
+    }
+
+    public static Path resolveUniqueEditedOutput(Path saveDir, VideoMetadata video) {
+        String nameSource = "";
+        if (video != null) {
+            String title = video.getTitle() != null ? video.getTitle().trim() : "";
+            String desc = video.getDescription() != null ? video.getDescription().trim() : "";
+            String tags = video.getHashtags() != null ? String.join(" ", video.getHashtags()).trim() : "";
+            StringBuilder sb = new StringBuilder();
+            if (!title.isEmpty()) {
+                sb.append(title);
+            }
+            if (!desc.isEmpty() && !desc.equals(title)) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(desc);
+            }
+            if (!tags.isEmpty() && !sb.toString().contains(tags)) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(tags);
+            }
+            nameSource = sb.toString();
+        }
+        String base = CommandBuilder.sanitizeFilename(
+                nameSource,
+                video != null ? video.getId() : "") + "_edited";
+        Path candidate = saveDir.resolve(base + ".mp4");
+        if (!Files.exists(candidate)) {
+            return candidate;
+        }
+        int suffix = 1;
+        while (true) {
+            Path numbered = saveDir.resolve(base + "_" + suffix + ".mp4");
+            if (!Files.exists(numbered)) {
+                return numbered;
+            }
+            suffix++;
+        }
+    }
+
+    private static void cleanupTempFiles(Path saveDir, final String prefix, Consumer<String> onLog) {
+        if (saveDir == null || !Files.isDirectory(saveDir)) {
+            return;
+        }
+        try (Stream<Path> stream = Files.list(saveDir)) {
+            List<Path> matches = new ArrayList<>();
+            stream.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().startsWith(prefix))
+                    .forEach(matches::add);
+            for (Path temp : matches) {
+                try {
+                    Files.deleteIfExists(temp);
+                } catch (IOException ex) {
+                    emitLog(onLog, "[warn] Could not delete temp file " + temp.getFileName() + ": " + ex.getMessage());
+                }
+            }
+        } catch (IOException ex) {
+            emitLog(onLog, "[warn] Failed to scan temp files for cleanup: " + ex.getMessage());
+        }
+    }
+
+    private static Path tryExtractDestinationPath(String line, Path saveDir) {
+        String trimmed = line.trim();
+        String marker = "[download] Destination:";
+        if (trimmed.startsWith(marker)) {
+            String raw = trimmed.substring(marker.length()).trim();
+            if (!raw.isEmpty()) {
+                try {
+                    return Paths.get(raw);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        String mergePrefix = "[Merger] Merging formats into \"";
+        if (trimmed.startsWith(mergePrefix) && trimmed.endsWith("\"")) {
+            String raw = trimmed.substring(mergePrefix.length(), trimmed.length() - 1).trim();
+            if (!raw.isEmpty()) {
+                try {
+                    return Paths.get(raw);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String summarizeStderr(List<String> lines) {
+        synchronized (lines) {
+            if (lines.isEmpty()) {
+                return "";
+            }
+            int start = Math.max(0, lines.size() - 3);
+            List<String> tail = new ArrayList<>();
+            for (int i = start; i < lines.size(); i++) {
+                String s = lines.get(i).trim();
+                if (!s.isEmpty()) {
+                    tail.add(s);
+                }
+            }
+            return String.join(" | ", tail);
+        }
+    }
+
+    private static void emitCancelled(
+            Consumer<ProgressUpdate> onProgress, int currentIndex, int total, String title) {
+        emitProgress(onProgress, new ProgressUpdate(
+                Stage.CANCELLED,
+                currentIndex,
+                total,
+                0.0,
+                0.0,
+                title,
+                "Cancelled"));
+    }
+
+    private static void emitProgress(Consumer<ProgressUpdate> onProgress, ProgressUpdate update) {
+        if (onProgress != null && update != null) {
+            onProgress.accept(update);
+        }
+    }
+
+    private static void emitLog(Consumer<String> onLog, String line) {
+        if (onLog != null && line != null) {
+            onLog.accept(line);
+        }
+    }
+
+    private static boolean isCancelled(BooleanSupplier cancelled) {
+        return cancelled != null && cancelled.getAsBoolean();
+    }
+}
