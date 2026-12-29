@@ -7,7 +7,7 @@
     <img src="https://img.shields.io/badge/Java-11%2B-orange?style=for-the-badge&logo=openjdk&logoColor=white" alt="Java 11+" />
     <img src="https://img.shields.io/badge/External%20JARs-0-brightgreen?style=for-the-badge" alt="Zero External JARs" />
     <img src="https://img.shields.io/badge/UI-Dark%20Swing-0F172A?style=for-the-badge" alt="Dark Swing UI" />
-    <img src="https://img.shields.io/badge/Tests-27%2F27%20Passing-10B981?style=for-the-badge" alt="27/27 Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-28%2F28%20Passing-10B981?style=for-the-badge" alt="28/28 Tests Passing" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows" />
   </p>
 </div>
@@ -30,6 +30,7 @@ TikTok Studio is a fast, multithreaded, **zero-external-JAR** desktop applicatio
 
 ## Key Features
 
+- **One-Click "Run All-in-One" Pipeline** — Paste a TikTok `@username` or URL and click **Run All-in-One** to fetch, select up to your limit (`10` / `20` / `50` / `All` / `Custom`), download, generate TTS voiceover, run **one single FFmpeg pass** (crop + 60s trim + crisp filters + voiceover merge), log `attribution.csv`, and open Meta Business Suite automatically.
 - **Unlimited Profile Fetching** — Paste any `@username` or `tiktok.com` profile/video URL (`Max Videos = 0` fetches all videos by default) to inspect **Title**, **Description**, **Hashtags**, **Likes**, **Shares**, **Views**, and **URL**.
 - **Instant In-Memory Table Sorting** — Click any column header (`Likes`, `Views`, `Shares`, `Title`, etc.) to sort smoothly on the spot.
 - **Smart Download Limit Prompt** — Check multiple videos and pick how many to process on the fly (**`10`**, **`20`**, **`50`**, **`All`**, or **`Custom...`**).
@@ -53,13 +54,11 @@ TikTok Studio is a fast, multithreaded, **zero-external-JAR** desktop applicatio
 
 ```mermaid
 flowchart LR
-    A["@username / URL"] --> B["yt-dlp --dump-json"]
-    B --> C["Sortable Swing Table\n(Title, Desc, Hashtags, Stats)"]
-    C --> D["Select & Limit\n(10 / 20 / 50 / All / Custom)"]
-    D --> E["yt-dlp Download\n(Live % Animation)"]
-    E --> F["FFmpeg Visual Edits\n(4:5 Crop, 60s Trim, Filters)"]
-    F --> G["Windows TTS Voiceover\n& FFmpeg Audio Merge"]
-    G --> H["attribution.csv +\nMeta Business Suite"]
+    A["@username / URL\n(Run All-in-One)"] --> B["yt-dlp Fetch\n& Auto-Select"]
+    B --> C["yt-dlp Download\n(Live % Animation)"]
+    C --> D["Windows TTS\nVoiceover (.wav)"]
+    D --> E["Single-Pass FFmpeg\n(4:5 Crop, 60s Trim,\nCrisp Filters + Voiceover)"]
+    E --> F["1 Complete .mp4\n+ attribution.csv\n+ Meta Business Suite"]
 ```
 
 ---
@@ -125,7 +124,7 @@ java -cp out\main tiktoktool.TikTokStudioApp
 jar --create --file TikTokStudioApp.jar --main-class tiktoktool.TikTokStudioApp -C out\main .
 ```
 
-### Run Offline Automated Tests (`27/27`)
+### Run Offline Automated Tests (`28/28`)
 ```powershell
 New-Item -ItemType Directory -Force out\test | Out-Null
 javac --release 11 -encoding UTF-8 -cp out\main -d out\test test\tiktoktool\*.java

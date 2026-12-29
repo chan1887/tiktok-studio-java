@@ -52,7 +52,8 @@ public final class ControllerAndUiTest {
                 test("animatedProgressBarEasingIndeterminateAndStop", ControllerAndUiTest::testAnimatedProgressBarEasingIndeterminateAndStop),
                 test("swingModelsAndUiLayoutSmokeTest", ControllerAndUiTest::testSwingModelsAndUiLayoutSmokeTest),
                 test("processRunnerMissingToolAndActiveCancellation", ControllerAndUiTest::testProcessRunnerMissingToolAndActiveCancellation),
-                test("processRunnerResolvesLocalBundledBinaries", ControllerAndUiTest::testProcessRunnerResolvesLocalBundledBinaries)
+                test("processRunnerResolvesLocalBundledBinaries", ControllerAndUiTest::testProcessRunnerResolvesLocalBundledBinaries),
+                test("unifiedSinglePassEditAndVoiceoverWorkflow", ControllerAndUiTest::testUnifiedSinglePassEditAndVoiceoverWorkflow)
         );
     }
 
@@ -791,6 +792,65 @@ public final class ControllerAndUiTest {
 
             String fallback = ProcessRunner.resolveExecutable("missing-tool-abc", Arrays.asList(binDir));
             assertEquals("missing-tool-abc", fallback, "Falls back to bare executable name when not bundled");
+        } finally {
+            deleteRecursively(tempDir);
+        }
+    }
+
+    private static void testUnifiedSinglePassEditAndVoiceoverWorkflow() throws Exception {
+        Path tempDir = createTempDir();
+        try {
+            VideoMetadata video = sampleVideo(1, "888", "Unified Clip", 90);
+            StubProcessExecutor exec = new StubProcessExecutor();
+            List<List<String>> allCommands = new ArrayList<>();
+
+            exec.mergedHandler = (cmd, out, err, cancelled) -> {
+                allCommands.add(cmd);
+                if ("yt-dlp".equals(cmd.get(0))) {
+                    String tpl = cmd.get(cmd.indexOf("-o") + 1);
+                    Path tmpFile = tempDir.resolve(tpl.replace("%(ext)s", "mp4"));
+                    Files.write(tmpFile, new byte[]{1, 2, 3});
+                    out.accept("[download] 100.0% of 2.00MiB at 4.00MiB/s ETA 00:00");
+                    return new ProcessExecutor.ProcessResult(0, false);
+                }
+                if ("powershell".equals(cmd.get(0))) {
+                    String script = cmd.get(cmd.size() - 1);
+                    int s = script.indexOf("SetOutputToWaveFile('") + "SetOutputToWaveFile('".length();
+                    int e = script.indexOf("')", s);
+                    Path wav = Path.of(script.substring(s, e));
+                    Files.write(wav, new byte[]{4, 5, 6});
+                    return new ProcessExecutor.ProcessResult(0, false);
+                }
+                return new ProcessExecutor.ProcessResult(1, false);
+            };
+
+            exec.splitHandler = (cmd, out, err, cancelled) -> {
+                allCommands.add(cmd);
+                assertEquals("ffmpeg", cmd.get(0), "Split execution runs ffmpeg once");
+                assertTrue(cmd.contains("-vf"), "Single-pass ffmpeg applies visual filters");
+                assertTrue(cmd.contains("-af") && cmd.contains("apad"), "Single-pass ffmpeg applies voiceover apad");
+                Path outFile = Path.of(cmd.get(cmd.size() - 1));
+                Files.write(outFile, new byte[]{7, 8, 9});
+                out.accept("out_time_us=60000000");
+                return new ProcessExecutor.ProcessResult(0, false);
+            };
+
+            TikTokToolController controller = new TikTokToolController(exec);
+            TikTokToolController.DownloadSummary summary = controller.downloadAndProcess(
+                    Collections.singletonList(video),
+                    tempDir,
+                    VisualEditSettings.defaults(),
+                    true,
+                    null,
+                    null,
+                    () -> false);
+
+            assertEquals(1, summary.getOutputFiles().size(), "Produces exactly 1 final output file");
+            assertTrue(Files.isRegularFile(summary.getOutputFiles().get(0)), "Final output file exists");
+            long ffmpegRuns = allCommands.stream().filter(c -> "ffmpeg".equals(c.get(0))).count();
+            assertEquals(1L, ffmpegRuns, "FFmpeg runs exactly once per video (single-pass)");
+            long remainingFiles = Files.list(tempDir).count();
+            assertEquals(1L, remainingFiles, "Only 1 complete MP4 remains (no temp video or wav files)");
         } finally {
             deleteRecursively(tempDir);
         }

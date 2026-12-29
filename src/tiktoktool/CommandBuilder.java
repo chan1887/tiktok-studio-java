@@ -118,6 +118,14 @@ public final class CommandBuilder {
     }
 
     public static List<String> buildFfmpegCommand(Path inputFile, Path outputFile, VisualEditSettings settings) {
+        return buildFfmpegCommand(inputFile, outputFile, settings, null);
+    }
+
+    public static List<String> buildFfmpegCommand(
+            Path inputFile,
+            Path outputFile,
+            VisualEditSettings settings,
+            Path voiceoverAudioFile) {
         if (inputFile == null) {
             throw new IllegalArgumentException("inputFile must not be null.");
         }
@@ -133,30 +141,55 @@ public final class CommandBuilder {
         cmd.add("-y");
         cmd.add("-i");
         cmd.add(inputFile.toString());
+        if (voiceoverAudioFile != null) {
+            cmd.add("-i");
+            cmd.add(voiceoverAudioFile.toString());
+        }
         cmd.add("-t");
         cmd.add(String.valueOf(MAX_DURATION_SECONDS));
 
-        String filterChain = buildFilterChain(settings);
-        if (!filterChain.isEmpty()) {
-            if (settings.getCropRatio() == CropRatio.ORIGINAL && !settings.isUpscale1080p()) {
-                filterChain = "crop=trunc(iw/2)*2:trunc(ih/2)*2," + filterChain;
+        if (settings.isEnabled()) {
+            String filterChain = buildFilterChain(settings);
+            if (!filterChain.isEmpty()) {
+                if (settings.getCropRatio() == CropRatio.ORIGINAL && !settings.isUpscale1080p()) {
+                    filterChain = "crop=trunc(iw/2)*2:trunc(ih/2)*2," + filterChain;
+                }
+                cmd.add("-vf");
+                cmd.add(filterChain);
             }
-            cmd.add("-vf");
-            cmd.add(filterChain);
+
+            cmd.add("-c:v");
+            cmd.add("libx264");
+            cmd.add("-preset");
+            cmd.add("medium");
+            cmd.add("-crf");
+            cmd.add(String.valueOf(DEFAULT_CRF));
+            cmd.add("-pix_fmt");
+            cmd.add("yuv420p");
+        } else {
+            cmd.add("-c:v");
+            cmd.add("copy");
         }
 
-        cmd.add("-c:v");
-        cmd.add("libx264");
-        cmd.add("-preset");
-        cmd.add("medium");
-        cmd.add("-crf");
-        cmd.add(String.valueOf(DEFAULT_CRF));
-        cmd.add("-pix_fmt");
-        cmd.add("yuv420p");
-        cmd.add("-c:a");
-        cmd.add("aac");
-        cmd.add("-b:a");
-        cmd.add("192k");
+        if (voiceoverAudioFile != null) {
+            cmd.add("-map");
+            cmd.add("0:v:0");
+            cmd.add("-map");
+            cmd.add("1:a:0");
+            cmd.add("-c:a");
+            cmd.add("aac");
+            cmd.add("-b:a");
+            cmd.add("192k");
+            cmd.add("-af");
+            cmd.add("apad");
+            cmd.add("-shortest");
+        } else {
+            cmd.add("-c:a");
+            cmd.add("aac");
+            cmd.add("-b:a");
+            cmd.add("192k");
+        }
+
         cmd.add("-movflags");
         cmd.add("+faststart");
         cmd.add("-progress");

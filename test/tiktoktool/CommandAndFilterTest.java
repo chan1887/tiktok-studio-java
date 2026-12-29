@@ -216,6 +216,20 @@ public final class CommandAndFilterTest {
         assertTrue(cmdWithVf.contains("-progress") && cmdWithVf.contains("pipe:1"), "Contains -progress pipe:1");
         assertEquals(outFile.toString(), cmdWithVf.get(cmdWithVf.size() - 1), "Output file is last arg");
 
+        Path voFile = Paths.get("vo.wav");
+        List<String> cmdSinglePassVo = CommandBuilder.buildFfmpegCommand(inFile, outFile, VisualEditSettings.defaults(), voFile);
+        assertTrue(cmdSinglePassVo.contains(voFile.toString()), "Single-pass FFmpeg includes voiceover input");
+        assertTrue(cmdSinglePassVo.contains("-vf"), "Single-pass FFmpeg includes visual filters");
+        assertTrue(cmdSinglePassVo.contains("-af") && cmdSinglePassVo.contains("apad") && cmdSinglePassVo.contains("-shortest"),
+                "Single-pass FFmpeg includes apad + shortest for full duration");
+        assertTrue(cmdSinglePassVo.contains("-map") && cmdSinglePassVo.contains("0:v:0") && cmdSinglePassVo.contains("1:a:0"),
+                "Single-pass FFmpeg maps video 0 and voiceover 1");
+
+        VisualEditSettings editsOff = new VisualEditSettings(false, CropRatio.ORIGINAL, 1.0, 0.0, 0.0, 0);
+        List<String> cmdVoOnly = CommandBuilder.buildFfmpegCommand(inFile, outFile, editsOff, voFile);
+        assertFalse(cmdVoOnly.contains("-vf"), "Voiceover-only FFmpeg omits -vf");
+        assertTrue(cmdVoOnly.contains("-c:v") && cmdVoOnly.contains("copy"), "Voiceover-only FFmpeg copies video stream");
+
         VisualEditSettings originalWithSat = new VisualEditSettings(true, CropRatio.ORIGINAL, 1.35, 0.0, 0.0, 0);
         assertEquals(
                 "eq=saturation=1.35:brightness=0.00",

@@ -347,12 +347,24 @@ public class TikTokToolController {
             Consumer<ProgressUpdate> onProgress,
             Consumer<String> onLog,
             BooleanSupplier cancelled) throws IOException, InterruptedException {
+        return downloadAndProcess(videos, saveDir, editSettings, false, onProgress, onLog, cancelled);
+    }
+
+    public DownloadSummary downloadAndProcess(
+            List<VideoMetadata> videos,
+            Path saveDir,
+            VisualEditSettings editSettings,
+            boolean enableVoiceover,
+            Consumer<ProgressUpdate> onProgress,
+            Consumer<String> onLog,
+            BooleanSupplier cancelled) throws IOException, InterruptedException {
         if (videos == null || videos.isEmpty()) {
             throw new IllegalArgumentException("Please select at least one video to download.");
         }
         Path validatedDir = validateSaveDirectory(saveDir);
         VisualEditSettings effective = editSettings == null ? VisualEditSettings.defaults() : editSettings;
         boolean applyEdits = effective.isEnabled() && effective.hasActiveFilters();
+        boolean needsFfmpeg = applyEdits || enableVoiceover;
 
         ProcessExecutor.ToolStatus ytDlpStatus = executor.checkExecutable("yt-dlp");
         if (!ytDlpStatus.isAvailable()) {
@@ -361,11 +373,11 @@ public class TikTokToolController {
                             + ytDlpStatus.getErrorMessage());
         }
 
-        if (applyEdits) {
+        if (needsFfmpeg) {
             ProcessExecutor.ToolStatus ffmpegStatus = executor.checkExecutable("ffmpeg");
             if (!ffmpegStatus.isAvailable()) {
                 throw new IllegalStateException(
-                        "FFmpeg is required when visual edits are enabled, but ffmpeg was not found in PATH. "
+                        "FFmpeg is required when visual edits or voiceover are enabled, but ffmpeg was not found in PATH. "
                                 + ffmpegStatus.getErrorMessage());
             }
         }
@@ -384,14 +396,14 @@ public class TikTokToolController {
                 throw new IllegalArgumentException("Selected video at index " + (i + 1) + " has no valid URL.");
             }
 
-            if (!applyEdits) {
+            if (!needsFfmpeg) {
                 Path downloaded = downloadDirect(video, i, total, validatedDir, onProgress, onLog, cancelled);
                 if (downloaded != null) {
                     savedFiles.add(downloaded);
                 }
             } else {
                 Path edited = downloadAndEditSingle(
-                        video, i, total, validatedDir, effective, onProgress, onLog, cancelled);
+                        video, i, total, validatedDir, effective, enableVoiceover, onProgress, onLog, cancelled);
                 savedFiles.add(edited);
             }
         }
@@ -489,6 +501,7 @@ public class TikTokToolController {
             final int total,
             final Path saveDir,
             final VisualEditSettings editSettings,
+            final boolean enableVoiceover,
             final Consumer<ProgressUpdate> onProgress,
             final Consumer<String> onLog,
             final BooleanSupplier cancelled) throws IOException, InterruptedException {
@@ -500,7 +513,7 @@ public class TikTokToolController {
         try {
             List<String> dlCmd = CommandBuilder.buildDownloadCommand(video.getUrl(), saveDir, tempTemplate);
             emitLog(onLog, "=== Video " + (index + 1) + "/" + total + ": " + video.getTitle() + " ===");
-            emitLog(onLog, "[Step 1/2] Downloading temporary source...");
+            emitLog(onLog, "[Step 1] Downloading temporary source...");
             emitLog(onLog, "> " + String.join(" ", dlCmd));
 
             emitProgress(onProgress, new ProgressUpdate(
@@ -555,14 +568,28 @@ public class TikTokToolController {
                         + " for: " + video.getTitle());
             }
 
+            Path voiceoverWav = null;
+            if (enableVoiceover) {
+                voiceoverWav = generateTempVoiceover(
+                        video, index, total, saveDir, prefix, onProgress, onLog, cancelled);
+            }
+
             finalOutput = resolveUniqueEditedOutput(saveDir, video);
-            List<String> ffmpegCmd = CommandBuilder.buildFfmpegCommand(tempInput, finalOutput, editSettings);
-            emitLog(onLog, "[Step 2/2] Applying FFmpeg visual edits -> " + finalOutput.getFileName());
-            emitLog(onLog, "Filter chain: " + CommandBuilder.buildFilterChain(editSettings));
+            List<String> ffmpegCmd = CommandBuilder.buildFfmpegCommand(
+                    tempInput, finalOutput, editSettings, voiceoverWav);
+            emitLog(onLog, voiceoverWav != null
+                    ? "[Step 2] Single-pass FFmpeg edit + voiceover -> " + finalOutput.getFileName()
+                    : "[Step 2] Applying FFmpeg visual edits -> " + finalOutput.getFileName());
+            if (editSettings.isEnabled()) {
+                emitLog(onLog, "Filter chain: " + CommandBuilder.buildFilterChain(editSettings));
+            }
             emitLog(onLog, "> " + String.join(" ", ffmpegCmd));
 
-            final Integer durationSeconds = video.getDurationSeconds();
-            double initialEditPct = (durationSeconds != null && durationSeconds > 0) ? 0.0 : -1.0;
+            Integer rawDuration = video.getDurationSeconds();
+            final Integer effectiveDuration = (rawDuration != null && rawDuration > 0)
+                    ? Integer.valueOf(Math.min(rawDuration.intValue(), CommandBuilder.MAX_DURATION_SECONDS))
+                    : rawDuration;
+            double initialEditPct = (effectiveDuration != null && effectiveDuration > 0) ? 0.0 : -1.0;
             emitProgress(onProgress, new ProgressUpdate(
                     Stage.EDITING,
                     index + 1,
@@ -570,7 +597,7 @@ public class TikTokToolController {
                     initialEditPct,
                     computeOverallPercent(index, total, Stage.EDITING, initialEditPct, true),
                     video.getTitle(),
-                    "Starting FFmpeg..."));
+                    voiceoverWav != null ? "Encoding video + voiceover..." : "Starting FFmpeg..."));
 
             final List<String> ffmpegStderr = Collections.synchronizedList(new ArrayList<String>());
             ProcessExecutor.ProcessResult ffResult = executor.executeSplit(
@@ -579,7 +606,7 @@ public class TikTokToolController {
                         @Override
                         public void accept(String stdoutLine) {
                             handleFfmpegProgressLine(
-                                    stdoutLine, durationSeconds, index, total, video.getTitle(), onProgress);
+                                    stdoutLine, effectiveDuration, index, total, video.getTitle(), onProgress);
                         }
                     },
                     new Consumer<String>() {
@@ -588,7 +615,7 @@ public class TikTokToolController {
                             if (stderrLine != null && !stderrLine.trim().isEmpty()) {
                                 ffmpegStderr.add(stderrLine);
                                 handleFfmpegProgressLine(
-                                        stderrLine, durationSeconds, index, total, video.getTitle(), onProgress);
+                                        stderrLine, effectiveDuration, index, total, video.getTitle(), onProgress);
                                 emitLog(onLog, "[ffmpeg] " + stderrLine);
                             }
                         }
@@ -606,7 +633,7 @@ public class TikTokToolController {
             }
 
             editSucceeded = true;
-            emitLog(onLog, "Saved edited video: " + finalOutput);
+            emitLog(onLog, "Saved complete video: " + finalOutput);
             emitProgress(onProgress, new ProgressUpdate(
                     Stage.EDITING,
                     index + 1,
@@ -625,6 +652,67 @@ public class TikTokToolController {
             }
             cleanupTempFiles(saveDir, prefix, onLog);
         }
+    }
+
+    private Path generateTempVoiceover(
+            VideoMetadata video,
+            int index,
+            int total,
+            Path saveDir,
+            String prefix,
+            Consumer<ProgressUpdate> onProgress,
+            Consumer<String> onLog,
+            BooleanSupplier cancelled) throws IOException, InterruptedException {
+        String text = (video.getTitle() != null && !video.getTitle().trim().isEmpty())
+                ? video.getTitle().trim()
+                : (video.getDescription() != null ? video.getDescription().trim() : "");
+        if (text.isEmpty()) {
+            emitLog(onLog, "[Voiceover] Skipped (empty title/description); keeping original audio.");
+            return null;
+        }
+
+        Path tempWav = saveDir.resolve(prefix + "voiceover.wav");
+        String psText = text.replace("'", "''");
+        String psOut = tempWav.toAbsolutePath().toString().replace("'", "''");
+        String script = "Add-Type -AssemblyName System.Speech; "
+                + "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                + "$s.SetOutputToWaveFile('" + psOut + "'); "
+                + "$s.Speak('" + psText + "'); "
+                + "$s.Dispose();";
+
+        emitLog(onLog, "[Voiceover] Generating TTS audio...");
+        emitProgress(onProgress, new ProgressUpdate(
+                Stage.EDITING,
+                index + 1,
+                total,
+                -1.0,
+                computeOverallPercent(index, total, Stage.EDITING, 0.0, true),
+                video.getTitle(),
+                "Generating voiceover..."));
+
+        List<String> psCmd = java.util.Arrays.asList("powershell", "-NoProfile", "-Command", script);
+        ProcessExecutor.ProcessResult ttsResult = executor.executeMerged(
+                psCmd,
+                new Consumer<String>() {
+                    @Override
+                    public void accept(String line) {
+                        if (line != null && !line.trim().isEmpty()) {
+                            emitLog(onLog, "[tts] " + line);
+                        }
+                    }
+                },
+                cancelled);
+
+        if (ttsResult.isCancelled() || isCancelled(cancelled)) {
+            emitCancelled(onProgress, index + 1, total, video.getTitle());
+            throw new CancellationException("Voiceover generation cancelled by user.");
+        }
+        if (ttsResult.getExitCode() == 0 && Files.isRegularFile(tempWav)) {
+            emitLog(onLog, "[Voiceover] Ready for single-pass FFmpeg merge.");
+            return tempWav;
+        }
+        emitLog(onLog, "[Voiceover] TTS failed (exit " + ttsResult.getExitCode() + "); keeping original audio.");
+        return null;
     }
 
     private void handleFfmpegProgressLine(
