@@ -98,6 +98,7 @@ public class TikTokStudioApp extends JFrame {
     private final JTabbedPane rightTabs = new JTabbedPane();
 
     private final AnimatedProgressBar progressBar = new AnimatedProgressBar();
+    private final javax.swing.JCheckBox skipDownloadedCheckBox = new javax.swing.JCheckBox("Skip Already Downloaded", true);
     private final javax.swing.JCheckBox narrationCheckBox = new javax.swing.JCheckBox("Narration / Original Media", true);
     private final javax.swing.JCheckBox trackAttributionCheckBox = new javax.swing.JCheckBox("Track Attribution (CSV)", true);
     private final JButton cancelButton = new JButton("Cancel");
@@ -336,6 +337,8 @@ public class TikTokStudioApp extends JFrame {
         bottom.setBorder(new EmptyBorder(2, 0, 0, 0));
 
         JPanel workflowBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        skipDownloadedCheckBox.setToolTipText("Never re-download videos already present in the save folder or recorded in .downloaded_ids.txt");
+        workflowBar.add(skipDownloadedCheckBox);
         workflowBar.add(narrationCheckBox);
         workflowBar.add(trackAttributionCheckBox);
         bottom.add(workflowBar, BorderLayout.NORTH);
@@ -726,6 +729,7 @@ public class TikTokStudioApp extends JFrame {
 
         final VisualEditSettings settings = editSettingsPanel.getSettings();
         final boolean doNarration = narrationCheckBox.isSelected();
+        final boolean skipDownloaded = skipDownloadedCheckBox.isSelected();
         final AtomicBoolean workerCancelFlag = new AtomicBoolean(false);
         activeCancelFlag = workerCancelFlag;
 
@@ -776,20 +780,48 @@ public class TikTokStudioApp extends JFrame {
                             throw new IllegalStateException("No videos were found for: " + rawInput);
                         }
 
-                        int countToProcess = chosenLimit.intValue() > 0
-                                ? Math.min(chosenLimit.intValue(), fetched.size())
-                                : fetched.size();
-                        List<VideoMetadata> batch = new java.util.ArrayList<>(fetched.subList(0, countToProcess));
-                        processedVideosRef.addAll(batch);
+                        java.util.Set<String> alreadyDone = skipDownloaded
+                                ? TikTokToolController.loadDownloadedIds(saveDir)
+                                : java.util.Collections.<String>emptySet();
+                        List<Integer> selectedRowIndices = new java.util.ArrayList<>();
+                        List<VideoMetadata> candidates = new java.util.ArrayList<>();
+                        int preSkipped = 0;
+                        for (int idx = 0; idx < fetched.size(); idx++) {
+                            VideoMetadata item = fetched.get(idx);
+                            String key = TikTokToolController.buildDedupKey(item);
+                            if (skipDownloaded && !key.isEmpty() && alreadyDone.contains(key)) {
+                                preSkipped++;
+                                continue;
+                            }
+                            candidates.add(item);
+                            selectedRowIndices.add(Integer.valueOf(idx));
+                            if (chosenLimit.intValue() > 0 && candidates.size() >= chosenLimit.intValue()) {
+                                break;
+                            }
+                        }
 
-                        publish(Integer.valueOf(countToProcess));
-                        publish("[All-in-One] Processing " + countToProcess + " of " + fetched.size() + " fetched video(s)...");
+                        if (candidates.isEmpty()) {
+                            publish("[All-in-One] All " + fetched.size() + " fetched video(s) were already downloaded.");
+                            return new TikTokToolController.DownloadSummary(
+                                    java.util.Collections.<Path>emptyList(),
+                                    fetched.size(),
+                                    0,
+                                    preSkipped,
+                                    java.util.Collections.<String>emptyList());
+                        }
+
+                        processedVideosRef.addAll(candidates);
+                        publish(selectedRowIndices);
+                        publish("[All-in-One] Processing " + candidates.size() + " new video(s)"
+                                + (preSkipped > 0 ? " (" + preSkipped + " already downloaded skipped)" : "")
+                                + "...");
 
                         return controller.downloadAndProcess(
-                                batch,
+                                candidates,
                                 saveDir,
                                 settings,
                                 doNarration,
+                                skipDownloaded,
                                 new Consumer<TikTokToolController.ProgressUpdate>() {
                                     @Override
                                     public void accept(TikTokToolController.ProgressUpdate update) {
@@ -810,10 +842,14 @@ public class TikTokStudioApp extends JFrame {
                         for (Object item : chunks) {
                             if (item instanceof VideoMetadata) {
                                 tableModel.addVideo((VideoMetadata) item);
-                            } else if (item instanceof Integer) {
-                                int selectCount = Math.min(((Integer) item).intValue(), tableModel.getRowCount());
-                                for (int r = 0; r < selectCount; r++) {
-                                    tableModel.setSelected(r, true);
+                            } else if (item instanceof List) {
+                                @SuppressWarnings("unchecked")
+                                List<Integer> indices = (List<Integer>) item;
+                                for (Integer idx : indices) {
+                                    int r = idx.intValue();
+                                    if (r >= 0 && r < tableModel.getRowCount()) {
+                                        tableModel.setSelected(r, true);
+                                    }
                                 }
                             } else if (item instanceof TikTokToolController.ProgressUpdate) {
                                 applyProgressUpdate((TikTokToolController.ProgressUpdate) item);
@@ -833,24 +869,23 @@ public class TikTokStudioApp extends JFrame {
                         }
                         try {
                             TikTokToolController.DownloadSummary summary = get();
-                            int succeeded = summary.getTotalAttempted() - summary.getFailedCount();
-                            String doneMsg = summary.getFailedCount() > 0
-                                    ? "Completed " + succeeded + " of " + summary.getTotalAttempted()
-                                            + " video(s) (" + summary.getFailedCount() + " skipped)"
-                                    : "Completed " + succeeded + " video(s)";
+                            int dupes = summary.getSkippedDuplicateCount();
+                            int failed = summary.getFailedCount();
+                            int succeeded = summary.getTotalAttempted() - dupes - failed;
+                            String doneMsg = formatCompletionSummary(succeeded, summary.getTotalAttempted(), dupes, failed);
                             progressBar.setProgressState(false, false, 100.0, doneMsg);
-                            appendLog("All-in-One complete! Saved " + succeeded + " video(s) to: " + saveDir);
-                            if (summary.getFailedCount() > 0) {
+                            appendLog("All-in-One complete! " + doneMsg + " -> " + saveDir);
+                            if (failed > 0) {
                                 rightTabs.setSelectedIndex(1);
                             }
-                            if (trackAttributionCheckBox.isSelected()) {
+                            if (trackAttributionCheckBox.isSelected() && !processedVideosRef.isEmpty()) {
                                 writeAttributionLog(saveDir, processedVideosRef);
                             }
                             JOptionPane.showMessageDialog(
                                     TikTokStudioApp.this,
-                                    doneMsg + " in:\n" + saveDir
-                                            + (summary.getFailedCount() > 0
-                                                    ? "\n\nCheck the Activity Log tab for skipped item details."
+                                    doneMsg + "\nSave folder: " + saveDir
+                                            + (failed > 0
+                                                    ? "\n\nCheck the Activity Log tab for failed item details."
                                                     : ""),
                                     "All-in-One Complete",
                                     JOptionPane.INFORMATION_MESSAGE);
@@ -929,6 +964,7 @@ public class TikTokStudioApp extends JFrame {
 
         final VisualEditSettings settings = editSettingsPanel.getSettings();
         final boolean doNarration = narrationCheckBox.isSelected();
+        final boolean skipDownloaded = skipDownloadedCheckBox.isSelected();
         final AtomicBoolean workerCancelFlag = new AtomicBoolean(false);
         activeCancelFlag = workerCancelFlag;
         setBusy(true);
@@ -943,6 +979,7 @@ public class TikTokStudioApp extends JFrame {
                                 saveDir,
                                 settings,
                                 doNarration,
+                                skipDownloaded,
                                 new Consumer<TikTokToolController.ProgressUpdate>() {
                                     @Override
                                     public void accept(TikTokToolController.ProgressUpdate update) {
@@ -984,24 +1021,23 @@ public class TikTokStudioApp extends JFrame {
                         }
                         try {
                             TikTokToolController.DownloadSummary summary = get();
-                            int succeeded = summary.getTotalAttempted() - summary.getFailedCount();
-                            String doneMsg = summary.getFailedCount() > 0
-                                    ? "Completed " + succeeded + " of " + summary.getTotalAttempted()
-                                            + " video(s) (" + summary.getFailedCount() + " skipped)"
-                                    : "Completed " + succeeded + " video(s)";
+                            int dupes = summary.getSkippedDuplicateCount();
+                            int failed = summary.getFailedCount();
+                            int succeeded = summary.getTotalAttempted() - dupes - failed;
+                            String doneMsg = formatCompletionSummary(succeeded, summary.getTotalAttempted(), dupes, failed);
                             progressBar.setProgressState(false, false, 100.0, doneMsg);
-                            appendLog("All done! Saved to: " + saveDir);
-                            if (summary.getFailedCount() > 0) {
+                            appendLog("All done! " + doneMsg + " -> " + saveDir);
+                            if (failed > 0) {
                                 rightTabs.setSelectedIndex(1);
                             }
-                            if (trackAttributionCheckBox.isSelected()) {
+                            if (trackAttributionCheckBox.isSelected() && succeeded > 0) {
                                 writeAttributionLog(saveDir, selectedVideos);
                             }
                             JOptionPane.showMessageDialog(
                                     TikTokStudioApp.this,
-                                    doneMsg + " in:\n" + saveDir
-                                            + (summary.getFailedCount() > 0
-                                                    ? "\n\nCheck the Activity Log tab for skipped item details."
+                                    doneMsg + "\nSave folder: " + saveDir
+                                            + (failed > 0
+                                                    ? "\n\nCheck the Activity Log tab for failed item details."
                                                     : ""),
                                     "Download Complete",
                                     JOptionPane.INFORMATION_MESSAGE);
@@ -1109,6 +1145,23 @@ public class TikTokStudioApp extends JFrame {
         int total = tableModel.getRowCount();
         selectionCountLabel.setText(selected + " of " + total + " selected");
         updateActionStates();
+    }
+
+    private static String formatCompletionSummary(int succeeded, int total, int dupes, int failed) {
+        if (dupes == total) {
+            return "All " + total + " video(s) already downloaded (0 new)";
+        }
+        if (dupes == 0 && failed == 0) {
+            return "Completed " + succeeded + " video(s)";
+        }
+        java.util.List<String> notes = new java.util.ArrayList<>();
+        if (dupes > 0) {
+            notes.add(dupes + " already downloaded");
+        }
+        if (failed > 0) {
+            notes.add(failed + " failed");
+        }
+        return "Completed " + succeeded + " of " + total + " video(s) (" + String.join(", ", notes) + ")";
     }
 
     private void writeAttributionLog(Path saveDir, List<VideoMetadata> videos) {

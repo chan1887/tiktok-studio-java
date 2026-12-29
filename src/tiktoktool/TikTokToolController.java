@@ -126,14 +126,19 @@ public class TikTokToolController {
         }
     }
 
+    public static final String DOWNLOAD_HISTORY_FILE = ".downloaded_ids.txt";
+    private static final java.util.regex.Pattern FILE_ID_PATTERN =
+            java.util.regex.Pattern.compile("\\[([A-Za-z0-9_-]{4,})\\]");
+
     public static final class DownloadSummary {
         private final List<Path> outputFiles;
         private final int totalAttempted;
         private final int failedCount;
+        private final int skippedDuplicateCount;
         private final List<String> failureDetails;
 
         public DownloadSummary(List<Path> outputFiles, int totalAttempted) {
-            this(outputFiles, totalAttempted, 0, Collections.emptyList());
+            this(outputFiles, totalAttempted, 0, 0, Collections.emptyList());
         }
 
         public DownloadSummary(
@@ -141,11 +146,21 @@ public class TikTokToolController {
                 int totalAttempted,
                 int failedCount,
                 List<String> failureDetails) {
+            this(outputFiles, totalAttempted, failedCount, 0, failureDetails);
+        }
+
+        public DownloadSummary(
+                List<Path> outputFiles,
+                int totalAttempted,
+                int failedCount,
+                int skippedDuplicateCount,
+                List<String> failureDetails) {
             this.outputFiles = outputFiles == null
                     ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(outputFiles));
             this.totalAttempted = totalAttempted;
             this.failedCount = Math.max(0, failedCount);
+            this.skippedDuplicateCount = Math.max(0, skippedDuplicateCount);
             this.failureDetails = failureDetails == null
                     ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(failureDetails));
@@ -161,6 +176,10 @@ public class TikTokToolController {
 
         public int getFailedCount() {
             return failedCount;
+        }
+
+        public int getSkippedDuplicateCount() {
+            return skippedDuplicateCount;
         }
 
         public List<String> getFailureDetails() {
@@ -369,7 +388,7 @@ public class TikTokToolController {
             Consumer<ProgressUpdate> onProgress,
             Consumer<String> onLog,
             BooleanSupplier cancelled) throws IOException, InterruptedException {
-        return downloadAndProcess(videos, saveDir, editSettings, false, onProgress, onLog, cancelled);
+        return downloadAndProcess(videos, saveDir, editSettings, false, false, onProgress, onLog, cancelled);
     }
 
     public DownloadSummary downloadAndProcess(
@@ -377,6 +396,19 @@ public class TikTokToolController {
             Path saveDir,
             VisualEditSettings editSettings,
             boolean enableVoiceover,
+            Consumer<ProgressUpdate> onProgress,
+            Consumer<String> onLog,
+            BooleanSupplier cancelled) throws IOException, InterruptedException {
+        return downloadAndProcess(
+                videos, saveDir, editSettings, enableVoiceover, false, onProgress, onLog, cancelled);
+    }
+
+    public DownloadSummary downloadAndProcess(
+            List<VideoMetadata> videos,
+            Path saveDir,
+            VisualEditSettings editSettings,
+            boolean enableVoiceover,
+            boolean skipAlreadyDownloaded,
             Consumer<ProgressUpdate> onProgress,
             Consumer<String> onLog,
             BooleanSupplier cancelled) throws IOException, InterruptedException {
@@ -404,9 +436,14 @@ public class TikTokToolController {
             }
         }
 
+        java.util.Set<String> downloadedIds = skipAlreadyDownloaded
+                ? loadDownloadedIds(validatedDir)
+                : new java.util.LinkedHashSet<String>();
+
         int total = videos.size();
         List<Path> savedFiles = new ArrayList<>();
         List<String> failures = new ArrayList<>();
+        int skippedDuplicates = 0;
 
         for (int i = 0; i < total; i++) {
             if (isCancelled(cancelled)) {
@@ -417,6 +454,23 @@ public class TikTokToolController {
             VideoMetadata video = videos.get(i);
             if (video == null || video.getUrl().trim().isEmpty()) {
                 throw new IllegalArgumentException("Selected video at index " + (i + 1) + " has no valid URL.");
+            }
+
+            String videoKey = buildDedupKey(video);
+            if (skipAlreadyDownloaded && !videoKey.isEmpty() && downloadedIds.contains(videoKey)) {
+                skippedDuplicates++;
+                emitLog(onLog, "[SKIPPED - ALREADY DOWNLOADED " + (i + 1) + "/" + total + "] "
+                        + video.getTitle() + " [" + videoKey + "]");
+                double overall = computeOverallPercent(indexOrZero(i), total, Stage.DOWNLOADING, 100.0, false);
+                emitProgress(onProgress, new ProgressUpdate(
+                        Stage.DOWNLOADING,
+                        i + 1,
+                        total,
+                        100.0,
+                        overall,
+                        video.getTitle(),
+                        "Already downloaded (skipped)"));
+                continue;
             }
 
             try {
@@ -430,6 +484,10 @@ public class TikTokToolController {
                             video, i, total, validatedDir, effective, enableVoiceover, onProgress, onLog, cancelled);
                     savedFiles.add(edited);
                 }
+                if (!videoKey.isEmpty()) {
+                    downloadedIds.add(videoKey);
+                    recordDownloadedId(validatedDir, videoKey, onLog);
+                }
             } catch (IOException ex) {
                 if (total == 1) {
                     throw ex;
@@ -440,15 +498,31 @@ public class TikTokToolController {
             }
         }
 
-        if (failures.size() == total) {
-            throw new IOException("All " + total + " video(s) failed. Last error: "
+        int attemptedNew = total - skippedDuplicates;
+        if (attemptedNew > 0 && failures.size() == attemptedNew) {
+            throw new IOException("All " + attemptedNew + " video(s) failed. Last error: "
                     + failures.get(failures.size() - 1));
         }
 
-        String summaryMsg = failures.isEmpty()
-                ? "Completed " + total + " video(s)."
-                : "Completed " + (total - failures.size()) + " of " + total
-                        + " video(s) (" + failures.size() + " skipped).";
+        int succeeded = total - skippedDuplicates - failures.size();
+        String summaryMsg;
+        if (skippedDuplicates == total) {
+            summaryMsg = "All " + total + " video(s) already downloaded (0 new).";
+        } else if (failures.isEmpty() && skippedDuplicates == 0) {
+            summaryMsg = "Completed " + succeeded + " video(s).";
+        } else {
+            StringBuilder sb = new StringBuilder();
+            sb.append("Completed ").append(succeeded).append(" of ").append(total).append(" video(s)");
+            List<String> notes = new ArrayList<>();
+            if (skippedDuplicates > 0) {
+                notes.add(skippedDuplicates + " already downloaded");
+            }
+            if (!failures.isEmpty()) {
+                notes.add(failures.size() + " failed");
+            }
+            sb.append(" (").append(String.join(", ", notes)).append(").");
+            summaryMsg = sb.toString();
+        }
 
         emitProgress(onProgress, new ProgressUpdate(
                 Stage.COMPLETED,
@@ -458,7 +532,84 @@ public class TikTokToolController {
                 100.0,
                 "",
                 summaryMsg));
-        return new DownloadSummary(savedFiles, total, failures.size(), failures);
+        return new DownloadSummary(savedFiles, total, failures.size(), skippedDuplicates, failures);
+    }
+
+    private static int indexOrZero(int i) {
+        return Math.max(0, i);
+    }
+
+    public static String buildDedupKey(VideoMetadata video) {
+        if (video == null) {
+            return "";
+        }
+        String id = video.getId() != null ? video.getId().trim() : "";
+        if (!id.isEmpty()) {
+            return id;
+        }
+        return video.getUrl() != null ? video.getUrl().trim() : "";
+    }
+
+    public static java.util.Set<String> loadDownloadedIds(Path saveDir) {
+        java.util.Set<String> ids = new java.util.LinkedHashSet<>();
+        if (saveDir == null || !Files.isDirectory(saveDir)) {
+            return ids;
+        }
+        Path historyFile = saveDir.resolve(DOWNLOAD_HISTORY_FILE);
+        if (Files.isRegularFile(historyFile)) {
+            try {
+                for (String line : Files.readAllLines(historyFile, java.nio.charset.StandardCharsets.UTF_8)) {
+                    String trimmed = line != null ? line.trim() : "";
+                    if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
+                        ids.add(trimmed);
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        try (Stream<Path> stream = Files.list(saveDir)) {
+            stream.filter(Files::isRegularFile).forEach(p -> {
+                String name = p.getFileName().toString();
+                if (!name.toLowerCase(Locale.ROOT).endsWith(".mp4")) {
+                    return;
+                }
+                java.util.regex.Matcher m = FILE_ID_PATTERN.matcher(name);
+                while (m.find()) {
+                    ids.add(m.group(1));
+                }
+            });
+        } catch (IOException ignored) {
+        }
+        return ids;
+    }
+
+    public static void recordDownloadedId(Path saveDir, String videoId, Consumer<String> onLog) {
+        if (saveDir == null || videoId == null || videoId.trim().isEmpty()) {
+            return;
+        }
+        String cleanId = videoId.trim();
+        Path historyFile = saveDir.resolve(DOWNLOAD_HISTORY_FILE);
+        try {
+            java.util.Set<String> existing = new java.util.LinkedHashSet<>();
+            if (Files.isRegularFile(historyFile)) {
+                for (String line : Files.readAllLines(historyFile, java.nio.charset.StandardCharsets.UTF_8)) {
+                    String trimmed = line != null ? line.trim() : "";
+                    if (!trimmed.isEmpty()) {
+                        existing.add(trimmed);
+                    }
+                }
+            }
+            if (!existing.contains(cleanId)) {
+                Files.writeString(
+                        historyFile,
+                        cleanId + System.lineSeparator(),
+                        java.nio.charset.StandardCharsets.UTF_8,
+                        java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.APPEND);
+            }
+        } catch (IOException ex) {
+            emitLog(onLog, "[warn] Could not update download history: " + ex.getMessage());
+        }
     }
 
     private Path downloadDirect(

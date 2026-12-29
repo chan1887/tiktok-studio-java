@@ -54,7 +54,8 @@ public final class ControllerAndUiTest {
                 test("processRunnerMissingToolAndActiveCancellation", ControllerAndUiTest::testProcessRunnerMissingToolAndActiveCancellation),
                 test("processRunnerResolvesLocalBundledBinaries", ControllerAndUiTest::testProcessRunnerResolvesLocalBundledBinaries),
                 test("unifiedSinglePassEditAndVoiceoverWorkflow", ControllerAndUiTest::testUnifiedSinglePassEditAndVoiceoverWorkflow),
-                test("batchSkipsFailedAndAudioOnlyItemsAndContinues", ControllerAndUiTest::testBatchSkipsFailedAndAudioOnlyItemsAndContinues)
+                test("batchSkipsFailedAndAudioOnlyItemsAndContinues", ControllerAndUiTest::testBatchSkipsFailedAndAudioOnlyItemsAndContinues),
+                test("skipAlreadyDownloadedDeduplicatesByFileAndHistory", ControllerAndUiTest::testSkipAlreadyDownloadedDeduplicatesByFileAndHistory)
         );
     }
 
@@ -853,8 +854,10 @@ public final class ControllerAndUiTest {
             assertTrue(Files.isRegularFile(summary.getOutputFiles().get(0)), "Final output file exists");
             long ffmpegRuns = allCommands.stream().filter(c -> "ffmpeg".equals(c.get(0))).count();
             assertEquals(1L, ffmpegRuns, "FFmpeg runs exactly once per video (single-pass)");
-            long remainingFiles = Files.list(tempDir).count();
-            assertEquals(1L, remainingFiles, "Only 1 complete MP4 remains (no temp video or wav files)");
+            long remainingMediaOrTemp = Files.list(tempDir)
+                    .filter(p -> !TikTokToolController.DOWNLOAD_HISTORY_FILE.equals(p.getFileName().toString()))
+                    .count();
+            assertEquals(1L, remainingMediaOrTemp, "Only 1 complete MP4 remains (no temp video or wav files)");
         } finally {
             deleteRecursively(tempDir);
         }
@@ -904,6 +907,72 @@ public final class ControllerAndUiTest {
                     "Captures exact yt-dlp ERROR line");
             assertTrue(summary.getFailureDetails().get(1).contains("Photo/audio-only"),
                     "Identifies photo/audio-only post");
+        } finally {
+            deleteRecursively(tempDir);
+        }
+    }
+
+    private static void testSkipAlreadyDownloadedDeduplicatesByFileAndHistory() throws Exception {
+        Path tempDir = createTempDir();
+        try {
+            // 1. Pre-existing MP4 with [1001] in filename
+            Files.write(tempDir.resolve("Existing Video [1001]_edited.mp4"), new byte[]{1});
+            // 2. Pre-existing ID in .downloaded_ids.txt
+            Files.writeString(
+                    tempDir.resolve(TikTokToolController.DOWNLOAD_HISTORY_FILE),
+                    "1002\n",
+                    java.nio.charset.StandardCharsets.UTF_8);
+
+            VideoMetadata v1 = sampleVideo(1, "1001", "Existing Video", 12);
+            VideoMetadata v2 = sampleVideo(2, "1002", "History Video", 12);
+            VideoMetadata v3 = sampleVideo(3, "1003", "Brand New Video", 12);
+            VideoMetadata v3Dup = sampleVideo(4, "1003", "Brand New Video", 12);
+
+            List<String> downloadedUrls = new ArrayList<>();
+            StubProcessExecutor exec = new StubProcessExecutor();
+            exec.mergedHandler = (cmd, out, err, cancelled) -> {
+                String url = cmd.get(cmd.size() - 1);
+                downloadedUrls.add(url);
+                String tpl = cmd.get(cmd.indexOf("-o") + 1);
+                Files.write(tempDir.resolve(tpl.replace("%(ext)s", "mp4")), new byte[]{1, 2, 3});
+                return new ProcessExecutor.ProcessResult(0, false);
+            };
+            exec.splitHandler = (cmd, out, err, cancelled) -> {
+                Files.write(Path.of(cmd.get(cmd.size() - 1)), new byte[]{9, 9});
+                return new ProcessExecutor.ProcessResult(0, false);
+            };
+
+            TikTokToolController controller = new TikTokToolController(exec);
+            TikTokToolController.DownloadSummary firstRun = controller.downloadAndProcess(
+                    Arrays.asList(v1, v2, v3, v3Dup),
+                    tempDir,
+                    VisualEditSettings.defaults(),
+                    false,
+                    true,
+                    null,
+                    null,
+                    () -> false);
+
+            assertEquals(4, firstRun.getTotalAttempted(), "4 videos checked");
+            assertEquals(3, firstRun.getSkippedDuplicateCount(), "v1, v2, and duplicate v3 skipped");
+            assertEquals(0, firstRun.getFailedCount(), "0 failures");
+            assertEquals(1, firstRun.getOutputFiles().size(), "Only 1 new video saved");
+            assertEquals(1, downloadedUrls.size(), "yt-dlp only called once for v3");
+            assertTrue(TikTokToolController.loadDownloadedIds(tempDir).contains("1003"),
+                    "1003 recorded into .downloaded_ids.txt");
+
+            // Re-running v3 must now skip it as already downloaded
+            TikTokToolController.DownloadSummary secondRun = controller.downloadAndProcess(
+                    Collections.singletonList(v3),
+                    tempDir,
+                    VisualEditSettings.defaults(),
+                    false,
+                    true,
+                    null,
+                    null,
+                    () -> false);
+            assertEquals(1, secondRun.getSkippedDuplicateCount(), "v3 skipped on second run");
+            assertEquals(1, downloadedUrls.size(), "yt-dlp not called again on second run");
         } finally {
             deleteRecursively(tempDir);
         }
