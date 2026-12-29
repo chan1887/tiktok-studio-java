@@ -77,11 +77,21 @@ public final class CommandAndFilterTest {
         VisualEditSettings defaults = VisualEditSettings.defaults();
         assertTrue(defaults.isEnabled(), "defaults enabled=true");
         assertEquals(CropRatio.RATIO_4_5, defaults.getCropRatio(), "defaults cropRatio=RATIO_4_5");
-        assertDoubleEquals(1.0, defaults.getSaturation(), 1e-9, "defaults saturation=1.0");
-        assertDoubleEquals(0.0, defaults.getBrightness(), 1e-9, "defaults brightness=0.0");
-        assertDoubleEquals(0.0, defaults.getSharpness(), 1e-9, "defaults sharpness=0.0");
+        assertDoubleEquals(1.10, defaults.getSaturation(), 1e-9, "defaults saturation=1.10");
+        assertDoubleEquals(0.03, defaults.getBrightness(), 1e-9, "defaults brightness=0.03");
+        assertDoubleEquals(1.08, defaults.getContrast(), 1e-9, "defaults contrast=1.08");
+        assertDoubleEquals(0.50, defaults.getSharpness(), 1e-9, "defaults sharpness=0.50");
         assertEquals(0, defaults.getFilmGrain(), "defaults filmGrain=0");
-        assertTrue(defaults.hasActiveFilters(), "RATIO_4_5 default counts as active filter");
+        assertTrue(defaults.isDenoiseBeforeSharpen(), "defaults denoiseBeforeSharpen=true");
+        assertTrue(defaults.isUpscale1080p(), "defaults upscale1080p=true");
+        assertTrue(defaults.hasActiveFilters(), "crisp defaults count as active filters");
+
+        assertThrows(IllegalArgumentException.class,
+                () -> new VisualEditSettings(true, CropRatio.RATIO_4_5, 1.0, 0.0, 0.49, 0.0, 0, false, false),
+                "contrast < 0.5");
+        assertThrows(IllegalArgumentException.class,
+                () -> new VisualEditSettings(true, CropRatio.RATIO_4_5, 1.0, 0.0, 2.01, 0.0, 0, false, false),
+                "contrast > 2.0");
 
         VisualEditSettings neutralOriginal = new VisualEditSettings(true, CropRatio.ORIGINAL, 1.0, 0.0, 0.0, 0);
         assertFalse(neutralOriginal.hasActiveFilters(), "ORIGINAL + neutral settings has no active filters");
@@ -160,6 +170,24 @@ public final class CommandAndFilterTest {
                 "noise=alls=20:allf=t+u",
                 CommandBuilder.buildFilterChain(new VisualEditSettings(true, CropRatio.ORIGINAL, 1.0, 0.0, 0.0, 20)),
                 "Film grain only");
+
+        // Crisp default preset filter chain
+        assertEquals(
+                "crop=trunc(min(iw\\,ih*4/5)/2)*2:trunc(min(ih\\,iw*5/4)/2)*2,"
+                        + "scale=1080:-2:flags=lanczos,"
+                        + "hqdn3d=1.5:1.5:6:6,"
+                        + "eq=contrast=1.08:saturation=1.10:brightness=0.03,"
+                        + "unsharp=5:5:0.50:5:5:0.0",
+                CommandBuilder.buildFilterChain(VisualEditSettings.defaults()),
+                "Crisp default filter chain");
+
+        // 1:5 upscale uses height cap to avoid extreme dimensions
+        VisualEditSettings ultraNarrowUpscale = new VisualEditSettings(
+                true, CropRatio.RATIO_1_5, 1.0, 0.0, 1.0, 0.0, 0, false, true);
+        assertEquals(
+                "crop=trunc(min(iw\\,ih/5)/2)*2:trunc(min(ih\\,iw*5)/2)*2,scale=-2:1920:flags=lanczos",
+                CommandBuilder.buildFilterChain(ultraNarrowUpscale),
+                "1:5 upscale caps height to 1920");
     }
 
     private static void testBuildFfmpegCommandWithAndWithoutFilters() {
@@ -172,7 +200,7 @@ public final class CommandAndFilterTest {
         assertEquals(
                 Arrays.asList(
                         "ffmpeg", "-y", "-i", inFile.toString(), "-t", "60",
-                        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+                        "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-progress", "pipe:1",
                         outFile.toString()),
                 cmdWithoutVf,

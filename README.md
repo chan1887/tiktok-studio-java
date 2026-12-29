@@ -36,7 +36,9 @@ TikTok Studio is a fast, multithreaded, **zero-external-JAR** desktop applicatio
 - **FFmpeg Visual Editing Pipeline (Enabled by Default)**
   - **Aspect-Ratio Cropping**: `4:5` (default), `1:5`, `9:16`, `16:9`, `1:1`, and `Original (No Crop)` using `libx264`-safe even-dimension expressions.
   - **Auto 60-Second Trim**: Automatically trims videos longer than 60 seconds (`-t 60`) while keeping shorter videos intact.
-  - **Color & Texture Controls**: Sliders for **Saturation** (`0.00–3.00`), **Brightness** (`-1.00–1.00`), **Sharpness** (`0.00–2.00`), and **Film Grain** (`0–50`) with **Reset Defaults**.
+  - **Crisp Clarity Preset ("ច្បាស់" Look — Enabled by Default)**:
+    - **Sharpness `0.50`** (`unsharp=5:5:0.50:5:5:0.0`), **Contrast `1.08`**, **Saturation `1.10`**, **Brightness `0.03`**, **Film Grain `0`**.
+    - **Light Denoise before Sharpening** (`hqdn3d=1.5:1.5:6:6`) + **Clean 1080p Lanczos Upscale** (`scale=1080:-2:flags=lanczos`) + high-detail **`-crf 18`** export.
   - **Descriptive Windows-Safe Filenames**: Saves `.mp4` files using the video's title, description, hashtags, and `[id]`, sanitized automatically for Windows paths.
 - **All-in-One Post-Download Workflow (Enabled by Default)**
   - **Automated Offline Voiceover + Single-File Output**: Generates voiceover via Windows `System.Speech`, merges it cleanly into the `.mp4` (preserving full video duration with `-af apad -shortest`), replaces the video in place, and deletes all temporary files so you get **one single complete `.mp4`** per video.
@@ -89,13 +91,16 @@ java -jar TikTokStudioApp.jar
 
 | Setting | Default | Range / Options | FFmpeg Behavior |
 | :--- | :--- | :--- | :--- |
-| **Apply FFmpeg Visual Edits** | **Enabled** | Checked / Unchecked | Runs full transcode (`libx264`, `crf 20`, `yuv420p`, `aac 192k`) |
+| **Apply FFmpeg Visual Edits** | **Enabled** | Checked / Unchecked | Runs high-detail transcode (`libx264`, **`crf 18`**, `yuv420p`, `aac 192k`) |
 | **Max Duration** | **60s** | Automatic | `-t 60` (trims videos > 60s; leaves shorter clips unchanged) |
 | **Crop Ratio** | **`4:5`** | `4:5`, `9:16`, `16:9`, `1:1`, `1:5`, `Original` | Centered even-dimension `crop=...` |
-| **Saturation** | `1.00` | `0.00` – `3.00` | `eq=saturation=...` |
-| **Brightness** | `0.00` | `-1.00` – `1.00` | `eq=brightness=...` |
-| **Sharpness** | `0.00` | `0.00` – `2.00` | `unsharp=5:5:<val>:5:5:0.0` |
-| **Film Grain** | `0` | `0` – `50` | `noise=alls=<val>:allf=t+u` |
+| **Upscale 1080p (Lanczos)** | **Enabled** | Checked / Unchecked | `scale=1080:-2:flags=lanczos` (`scale=-2:1920:flags=lanczos` for `1:5`) |
+| **Denoise (hqdn3d)** | **Enabled** | Checked / Unchecked | `hqdn3d=1.5:1.5:6:6` applied right before sharpening |
+| **Saturation** | **`1.10`** | `0.00` – `3.00` | `eq=contrast=...:saturation=...:brightness=...` |
+| **Brightness** | **`0.03`** | `-1.00` – `1.00` | `eq=contrast=...:saturation=...:brightness=...` |
+| **Contrast** | **`1.08`** | `0.50` – `2.00` | `eq=contrast=...:saturation=...:brightness=...` |
+| **Sharpness** | **`0.50`** | `0.00` – `2.00` | `unsharp=5:5:<val>:5:5:0.0` |
+| **Film Grain** | **`0`** | `0` – `50` | `noise=alls=<val>:allf=t+u` |
 
 ---
 

@@ -12,6 +12,7 @@ import javax.swing.SwingConstants;
 import javax.swing.event.ChangeEvent;
 import javax.swing.event.ChangeListener;
 import java.awt.Dimension;
+import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
@@ -24,27 +25,41 @@ import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * Swing panel for configuring optional FFmpeg crop and visual adjustment filters.
+ * Swing panel for configuring optional FFmpeg crop, clarity enhancements, and visual adjustment filters.
  * Implements Scrollable so it fits cleanly inside a vertical JScrollPane without horizontal clipping.
  */
 public class EditSettingsPanel extends JPanel implements Scrollable {
 
+    private static final int DEFAULT_SAT_TICK = (int) Math.round(VisualEditSettings.DEFAULT_SATURATION * 100.0);
+    private static final int DEFAULT_BRIGHT_TICK = (int) Math.round(VisualEditSettings.DEFAULT_BRIGHTNESS * 100.0);
+    private static final int DEFAULT_CONTRAST_TICK = (int) Math.round(VisualEditSettings.DEFAULT_CONTRAST * 100.0);
+    private static final int DEFAULT_SHARP_TICK = (int) Math.round(VisualEditSettings.DEFAULT_SHARPNESS * 50.0);
+    private static final int DEFAULT_GRAIN_TICK = VisualEditSettings.DEFAULT_FILM_GRAIN;
+
     private final JCheckBox enabledCheckBox = new JCheckBox("Apply FFmpeg Visual Edits", true);
     private final JComboBox<CropRatio> cropComboBox = new JComboBox<>(CropRatio.values());
 
-    private final JSlider saturationSlider = createSlider(0, 300, 100);
-    private final JSlider brightnessSlider = createSlider(-100, 100, 0);
-    private final JSlider sharpnessSlider = createSlider(0, 100, 0);
-    private final JSlider filmGrainSlider = createSlider(0, 50, 0);
+    private final JSlider saturationSlider = createSlider(0, 300, DEFAULT_SAT_TICK);
+    private final JSlider brightnessSlider = createSlider(-100, 100, DEFAULT_BRIGHT_TICK);
+    private final JSlider contrastSlider = createSlider(50, 200, DEFAULT_CONTRAST_TICK);
+    private final JSlider sharpnessSlider = createSlider(0, 100, DEFAULT_SHARP_TICK);
+    private final JSlider filmGrainSlider = createSlider(0, 50, DEFAULT_GRAIN_TICK);
 
-    private final JLabel saturationValueLabel = createValueLabel("1.00");
-    private final JLabel brightnessValueLabel = createValueLabel("0.00");
-    private final JLabel sharpnessValueLabel = createValueLabel("0.00");
+    private final JCheckBox denoiseCheckBox = new JCheckBox(
+            "Denoise (hqdn3d)", VisualEditSettings.DEFAULT_DENOISE_BEFORE_SHARPEN);
+    private final JCheckBox upscale1080pCheckBox = new JCheckBox(
+            "Upscale 1080p (Lanczos)", VisualEditSettings.DEFAULT_UPSCALE_1080P);
+
+    private final JLabel saturationValueLabel = createValueLabel("1.10");
+    private final JLabel brightnessValueLabel = createValueLabel("0.03");
+    private final JLabel contrastValueLabel = createValueLabel("1.08");
+    private final JLabel sharpnessValueLabel = createValueLabel("0.50");
     private final JLabel filmGrainValueLabel = createValueLabel("0");
 
     private final JLabel cropLabel = new JLabel("Crop Ratio:");
     private final JLabel satTitleLabel = new JLabel("Saturation:");
     private final JLabel brightTitleLabel = new JLabel("Brightness:");
+    private final JLabel contrastTitleLabel = new JLabel("Contrast:");
     private final JLabel sharpTitleLabel = new JLabel("Sharpness:");
     private final JLabel grainTitleLabel = new JLabel("Film Grain:");
 
@@ -57,6 +72,8 @@ public class EditSettingsPanel extends JPanel implements Scrollable {
 
         cropComboBox.setSelectedItem(CropRatio.DEFAULT);
         enabledCheckBox.setFont(enabledCheckBox.getFont().deriveFont(Font.BOLD));
+        denoiseCheckBox.setToolTipText("Apply hqdn3d=1.5:1.5:6:6 light denoising before sharpening");
+        upscale1080pCheckBox.setToolTipText("Apply Lanczos 1080p upscale (scale=1080:-2:flags=lanczos) before sharpening");
 
         initLayout();
         wireEvents();
@@ -97,15 +114,30 @@ public class EditSettingsPanel extends JPanel implements Scrollable {
         g.weightx = 1.0;
         add(cropComboBox, g);
 
-        // Row 2..5: Sliders + numeric readouts
+        // Row 2..6: Sliders + numeric readouts
         g.gridwidth = 1;
         addSliderRow(2, satTitleLabel, saturationSlider, saturationValueLabel);
         addSliderRow(3, brightTitleLabel, brightnessSlider, brightnessValueLabel);
-        addSliderRow(4, sharpTitleLabel, sharpnessSlider, sharpnessValueLabel);
-        addSliderRow(5, grainTitleLabel, filmGrainSlider, filmGrainValueLabel);
+        addSliderRow(4, contrastTitleLabel, contrastSlider, contrastValueLabel);
+        addSliderRow(5, sharpTitleLabel, sharpnessSlider, sharpnessValueLabel);
+        addSliderRow(6, grainTitleLabel, filmGrainSlider, filmGrainValueLabel);
+
+        // Row 7: Clarity enhancement toggles
+        JPanel clarityToggles = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        clarityToggles.setOpaque(false);
+        clarityToggles.add(denoiseCheckBox);
+        clarityToggles.add(upscale1080pCheckBox);
+
+        g.gridy = 7;
+        g.gridx = 0;
+        g.gridwidth = 3;
+        g.weightx = 1.0;
+        g.fill = GridBagConstraints.HORIZONTAL;
+        g.anchor = GridBagConstraints.WEST;
+        add(clarityToggles, g);
 
         // Vertical filler so rows stay top-aligned inside scroll pane
-        g.gridy = 6;
+        g.gridy = 8;
         g.gridx = 0;
         g.gridwidth = 3;
         g.weightx = 1.0;
@@ -118,7 +150,7 @@ public class EditSettingsPanel extends JPanel implements Scrollable {
 
     private void addSliderRow(int row, JLabel titleLabel, JSlider slider, JLabel valueLabel) {
         GridBagConstraints g = new GridBagConstraints();
-        g.insets = new Insets(3, 4, 3, 4);
+        g.insets = new Insets(2, 4, 2, 4);
         g.gridy = row;
 
         g.gridx = 0;
@@ -148,12 +180,15 @@ public class EditSettingsPanel extends JPanel implements Scrollable {
             }
         });
 
-        cropComboBox.addActionListener(new ActionListener() {
+        ActionListener notifyOnly = new ActionListener() {
             @Override
             public void actionPerformed(ActionEvent e) {
                 notifyChangeListeners();
             }
-        });
+        };
+        cropComboBox.addActionListener(notifyOnly);
+        denoiseCheckBox.addActionListener(notifyOnly);
+        upscale1080pCheckBox.addActionListener(notifyOnly);
 
         ChangeListener sliderListener = new ChangeListener() {
             @Override
@@ -164,6 +199,7 @@ public class EditSettingsPanel extends JPanel implements Scrollable {
         };
         saturationSlider.addChangeListener(sliderListener);
         brightnessSlider.addChangeListener(sliderListener);
+        contrastSlider.addChangeListener(sliderListener);
         sharpnessSlider.addChangeListener(sliderListener);
         filmGrainSlider.addChangeListener(sliderListener);
 
@@ -178,11 +214,13 @@ public class EditSettingsPanel extends JPanel implements Scrollable {
     private void updateValueLabels() {
         double sat = saturationSlider.getValue() / 100.0;
         double bright = brightnessSlider.getValue() / 100.0;
+        double contrast = contrastSlider.getValue() / 100.0;
         double sharp = sharpnessSlider.getValue() / 50.0;
         int grain = filmGrainSlider.getValue();
 
         saturationValueLabel.setText(String.format(Locale.US, "%.2f", sat));
         brightnessValueLabel.setText(String.format(Locale.US, "%.2f", bright));
+        contrastValueLabel.setText(String.format(Locale.US, "%.2f", contrast));
         sharpnessValueLabel.setText(String.format(Locale.US, "%.2f", sharp));
         filmGrainValueLabel.setText(String.valueOf(grain));
     }
@@ -197,20 +235,28 @@ public class EditSettingsPanel extends JPanel implements Scrollable {
         brightTitleLabel.setEnabled(editsOn);
         brightnessSlider.setEnabled(editsOn);
         brightnessValueLabel.setEnabled(editsOn);
+        contrastTitleLabel.setEnabled(editsOn);
+        contrastSlider.setEnabled(editsOn);
+        contrastValueLabel.setEnabled(editsOn);
         sharpTitleLabel.setEnabled(editsOn);
         sharpnessSlider.setEnabled(editsOn);
         sharpnessValueLabel.setEnabled(editsOn);
         grainTitleLabel.setEnabled(editsOn);
         filmGrainSlider.setEnabled(editsOn);
         filmGrainValueLabel.setEnabled(editsOn);
+        denoiseCheckBox.setEnabled(editsOn);
+        upscale1080pCheckBox.setEnabled(editsOn);
     }
 
     public void resetDefaults() {
         cropComboBox.setSelectedItem(CropRatio.DEFAULT);
-        saturationSlider.setValue(100);
-        brightnessSlider.setValue(0);
-        sharpnessSlider.setValue(0);
-        filmGrainSlider.setValue(0);
+        saturationSlider.setValue(DEFAULT_SAT_TICK);
+        brightnessSlider.setValue(DEFAULT_BRIGHT_TICK);
+        contrastSlider.setValue(DEFAULT_CONTRAST_TICK);
+        sharpnessSlider.setValue(DEFAULT_SHARP_TICK);
+        filmGrainSlider.setValue(DEFAULT_GRAIN_TICK);
+        denoiseCheckBox.setSelected(VisualEditSettings.DEFAULT_DENOISE_BEFORE_SHARPEN);
+        upscale1080pCheckBox.setSelected(VisualEditSettings.DEFAULT_UPSCALE_1080P);
         updateValueLabels();
         notifyChangeListeners();
     }
@@ -225,8 +271,11 @@ public class EditSettingsPanel extends JPanel implements Scrollable {
                 ratio,
                 saturationSlider.getValue() / 100.0,
                 brightnessSlider.getValue() / 100.0,
+                contrastSlider.getValue() / 100.0,
                 sharpnessSlider.getValue() / 50.0,
-                filmGrainSlider.getValue());
+                filmGrainSlider.getValue(),
+                denoiseCheckBox.isSelected(),
+                upscale1080pCheckBox.isSelected());
     }
 
     public boolean isEditsEnabled() {
@@ -269,12 +318,24 @@ public class EditSettingsPanel extends JPanel implements Scrollable {
         return brightnessSlider;
     }
 
+    public JSlider getContrastSlider() {
+        return contrastSlider;
+    }
+
     public JSlider getSharpnessSlider() {
         return sharpnessSlider;
     }
 
     public JSlider getFilmGrainSlider() {
         return filmGrainSlider;
+    }
+
+    public JCheckBox getDenoiseCheckBox() {
+        return denoiseCheckBox;
+    }
+
+    public JCheckBox getUpscale1080pCheckBox() {
+        return upscale1080pCheckBox;
     }
 
     public JButton getResetButton() {

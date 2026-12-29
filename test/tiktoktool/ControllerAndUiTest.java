@@ -598,10 +598,13 @@ public final class ControllerAndUiTest {
             panel.resetDefaults();
             VisualEditSettings reset = panel.getSettings();
             assertEquals(CropRatio.RATIO_4_5, reset.getCropRatio(), "reset crop ratio 4:5");
-            assertDoubleEquals(1.0, reset.getSaturation(), 1e-6, "reset saturation 1.0");
-            assertDoubleEquals(0.0, reset.getBrightness(), 1e-6, "reset brightness 0.0");
-            assertDoubleEquals(0.0, reset.getSharpness(), 1e-6, "reset sharpness 0.0");
+            assertDoubleEquals(1.10, reset.getSaturation(), 1e-6, "reset saturation 1.10");
+            assertDoubleEquals(0.03, reset.getBrightness(), 1e-6, "reset brightness 0.03");
+            assertDoubleEquals(1.08, reset.getContrast(), 1e-6, "reset contrast 1.08");
+            assertDoubleEquals(0.50, reset.getSharpness(), 1e-6, "reset sharpness 0.50");
             assertEquals(0, reset.getFilmGrain(), "reset filmGrain 0");
+            assertTrue(reset.isDenoiseBeforeSharpen(), "reset denoise true");
+            assertTrue(reset.isUpscale1080p(), "reset upscale1080p true");
         });
 
         if (GraphicsEnvironment.isHeadless()) {

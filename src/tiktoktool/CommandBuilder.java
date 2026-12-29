@@ -14,6 +14,7 @@ public final class CommandBuilder {
 
     public static final String DEFAULT_OUTPUT_TEMPLATE = "%(title).50B %(description).50B [%(id)s].%(ext)s";
     public static final int MAX_DURATION_SECONDS = 60;
+    public static final int DEFAULT_CRF = 18;
 
     private static final int MAX_FILENAME_CODE_POINTS = 80;
     private static final Pattern ILLEGAL_FILENAME_CHARS = Pattern.compile("[\\\\/:*?\"<>|\\p{Cntrl}]");
@@ -81,9 +82,25 @@ public final class CommandBuilder {
             filters.add(crop);
         }
 
+        if (settings.isUpscale1080p()) {
+            if (settings.getCropRatio() == CropRatio.RATIO_1_5) {
+                filters.add("scale=-2:1920:flags=lanczos");
+            } else {
+                filters.add("scale=1080:-2:flags=lanczos");
+            }
+        }
+
+        if (settings.isDenoiseBeforeSharpen()) {
+            filters.add("hqdn3d=1.5:1.5:6:6");
+        }
+
         double sat = settings.getSaturation();
         double bright = settings.getBrightness();
-        if (Math.abs(sat - 1.0) > 1e-6 || Math.abs(bright) > 1e-6) {
+        double contrast = settings.getContrast();
+        if (Math.abs(contrast - 1.0) > 1e-6) {
+            filters.add(String.format(
+                    Locale.US, "eq=contrast=%.2f:saturation=%.2f:brightness=%.2f", contrast, sat, bright));
+        } else if (Math.abs(sat - 1.0) > 1e-6 || Math.abs(bright) > 1e-6) {
             filters.add(String.format(Locale.US, "eq=saturation=%.2f:brightness=%.2f", sat, bright));
         }
 
@@ -121,7 +138,7 @@ public final class CommandBuilder {
 
         String filterChain = buildFilterChain(settings);
         if (!filterChain.isEmpty()) {
-            if (settings.getCropRatio() == CropRatio.ORIGINAL) {
+            if (settings.getCropRatio() == CropRatio.ORIGINAL && !settings.isUpscale1080p()) {
                 filterChain = "crop=trunc(iw/2)*2:trunc(ih/2)*2," + filterChain;
             }
             cmd.add("-vf");
@@ -133,7 +150,7 @@ public final class CommandBuilder {
         cmd.add("-preset");
         cmd.add("medium");
         cmd.add("-crf");
-        cmd.add("20");
+        cmd.add(String.valueOf(DEFAULT_CRF));
         cmd.add("-pix_fmt");
         cmd.add("yuv420p");
         cmd.add("-c:a");
