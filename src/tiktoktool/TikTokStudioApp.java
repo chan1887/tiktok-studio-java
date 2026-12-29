@@ -731,6 +731,7 @@ public class TikTokStudioApp extends JFrame {
                             runVoiceoverPipeline(
                                     saveDir,
                                     selectedVideos,
+                                    summary.getOutputFiles(),
                                     new Consumer<String>() {
                                         @Override
                                         public void accept(String logLine) {
@@ -900,6 +901,7 @@ public class TikTokStudioApp extends JFrame {
     private void runVoiceoverPipeline(
             Path saveDir,
             List<VideoMetadata> videos,
+            List<Path> outputFiles,
             Consumer<String> onLog,
             Consumer<TikTokToolController.ProgressUpdate> onProgress,
             BooleanSupplier cancelled) {
@@ -915,10 +917,26 @@ public class TikTokStudioApp extends JFrame {
             if (text.isEmpty()) {
                 continue;
             }
+
+            Path videoFile = (outputFiles != null && i < outputFiles.size()
+                    && outputFiles.get(i) != null
+                    && java.nio.file.Files.isRegularFile(outputFiles.get(i)))
+                    ? outputFiles.get(i)
+                    : findDownloadedVideo(saveDir, v);
+
             String baseName = CommandBuilder.sanitizeFilename(v.getTitle(), v.getId());
-            Path wavPath = saveDir.resolve(baseName + "_voiceover.wav");
+            if (videoFile == null) {
+                if (onLog != null) {
+                    onLog.accept("[Voiceover] Could not find matching .mp4 to merge for: " + baseName);
+                }
+                continue;
+            }
+
+            long stamp = System.currentTimeMillis();
+            Path tempWav = saveDir.resolve(".tiktok_vo_" + (i + 1) + "_" + stamp + ".wav");
+            Path tempMerged = saveDir.resolve(".tiktok_vo_merge_" + (i + 1) + "_" + stamp + ".mp4");
             String psText = text.replace("'", "''");
-            String psOut = wavPath.toAbsolutePath().toString().replace("'", "''");
+            String psOut = tempWav.toAbsolutePath().toString().replace("'", "''");
             String script = "Add-Type -AssemblyName System.Speech; "
                     + "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
                     + "$s.SetOutputToWaveFile('" + psOut + "'); "
@@ -947,57 +965,71 @@ public class TikTokStudioApp extends JFrame {
                 if (cancelled != null && cancelled.getAsBoolean()) {
                     return;
                 }
-                if (exit == 0) {
+                if (exit != 0 || !java.nio.file.Files.isRegularFile(tempWav)) {
                     if (onLog != null) {
-                        onLog.accept("[Voiceover] Generated: " + wavPath.getFileName());
+                        onLog.accept("[Voiceover] Failed (exit " + exit + ") for: " + baseName);
                     }
-                    Path videoFile = findDownloadedVideo(saveDir, v);
-                    if (videoFile != null) {
-                        if (onProgress != null) {
-                            onProgress.accept(new TikTokToolController.ProgressUpdate(
-                                    TikTokToolController.Stage.EDITING,
-                                    i + 1,
-                                    total,
-                                    -1.0,
-                                    -1.0,
-                                    v.getTitle(),
-                                    "Merging voiceover..."));
-                        }
-                        Path finalMp4 = saveDir.resolve(baseName + "_final.mp4");
-                        List<String> ffCmd = List.of(
-                                ProcessRunner.resolveExecutable("ffmpeg"), "-y",
-                                "-i", videoFile.toAbsolutePath().toString(),
-                                "-i", wavPath.toAbsolutePath().toString(),
-                                "-map", "0:v:0",
-                                "-map", "1:a:0",
-                                "-c:v", "copy",
-                                "-c:a", "aac",
-                                "-shortest",
-                                finalMp4.toAbsolutePath().toString()
-                        );
-                        ProcessBuilder ffPb = new ProcessBuilder(ffCmd).redirectErrorStream(true);
-                        ProcessRunner.prependLocalBinToPath(ffPb);
-                        Process ff = ffPb.start();
-                        try (java.io.InputStream ffIs = ff.getInputStream()) {
-                            ffIs.readAllBytes();
-                        }
-                        int ffExit = ff.waitFor();
-                        if (onLog != null) {
-                            if (ffExit == 0) {
-                                onLog.accept("[Voiceover] Merged into: " + finalMp4.getFileName());
-                            } else {
-                                onLog.accept("[Voiceover] FFmpeg merge failed (exit " + ffExit + ") for: " + baseName);
-                            }
-                        }
-                    } else if (onLog != null) {
-                        onLog.accept("[Voiceover] Could not find matching .mp4 to merge for: " + baseName);
+                    continue;
+                }
+
+                if (onProgress != null) {
+                    onProgress.accept(new TikTokToolController.ProgressUpdate(
+                            TikTokToolController.Stage.EDITING,
+                            i + 1,
+                            total,
+                            -1.0,
+                            -1.0,
+                            v.getTitle(),
+                            "Merging voiceover into final video..."));
+                }
+
+                List<String> ffCmd = List.of(
+                        ProcessRunner.resolveExecutable("ffmpeg"), "-y",
+                        "-i", videoFile.toAbsolutePath().toString(),
+                        "-i", tempWav.toAbsolutePath().toString(),
+                        "-map", "0:v:0",
+                        "-map", "1:a:0",
+                        "-c:v", "copy",
+                        "-c:a", "aac",
+                        "-b:a", "192k",
+                        "-af", "apad",
+                        "-shortest",
+                        "-movflags", "+faststart",
+                        tempMerged.toAbsolutePath().toString()
+                );
+                ProcessBuilder ffPb = new ProcessBuilder(ffCmd).redirectErrorStream(true);
+                ProcessRunner.prependLocalBinToPath(ffPb);
+                Process ff = ffPb.start();
+                try (java.io.InputStream ffIs = ff.getInputStream()) {
+                    ffIs.readAllBytes();
+                }
+                int ffExit = ff.waitFor();
+                if (cancelled != null && cancelled.getAsBoolean()) {
+                    return;
+                }
+                if (ffExit == 0 && java.nio.file.Files.isRegularFile(tempMerged)) {
+                    java.nio.file.Files.move(
+                            tempMerged,
+                            videoFile,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    if (onLog != null) {
+                        onLog.accept("[Voiceover] Completed single file: " + videoFile.getFileName());
                     }
                 } else if (onLog != null) {
-                    onLog.accept("[Voiceover] Failed (exit " + exit + ") for: " + baseName);
+                    onLog.accept("[Voiceover] FFmpeg merge failed (exit " + ffExit + ") for: " + baseName);
                 }
             } catch (Exception ex) {
                 if (onLog != null) {
                     onLog.accept("[Voiceover] Error for " + baseName + ": " + ex.getMessage());
+                }
+            } finally {
+                try {
+                    java.nio.file.Files.deleteIfExists(tempWav);
+                } catch (Exception ignored) {
+                }
+                try {
+                    java.nio.file.Files.deleteIfExists(tempMerged);
+                } catch (Exception ignored) {
                 }
             }
         }

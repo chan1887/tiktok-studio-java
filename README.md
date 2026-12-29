@@ -39,7 +39,7 @@ TikTok Studio is a fast, multithreaded, **zero-external-JAR** desktop applicatio
   - **Color & Texture Controls**: Sliders for **Saturation** (`0.00–3.00`), **Brightness** (`-1.00–1.00`), **Sharpness** (`0.00–2.00`), and **Film Grain** (`0–50`) with **Reset Defaults**.
   - **Descriptive Windows-Safe Filenames**: Saves `.mp4` files using the video's title, description, hashtags, and `[id]`, sanitized automatically for Windows paths.
 - **All-in-One Post-Download Workflow (Enabled by Default)**
-  - **Automated Offline Voiceover + Merge**: Generates `<title>_voiceover.wav` via Windows `System.Speech` and automatically muxes it into `<title> [<id>]_final.mp4` using FFmpeg.
+  - **Automated Offline Voiceover + Single-File Output**: Generates voiceover via Windows `System.Speech`, merges it cleanly into the `.mp4` (preserving full video duration with `-af apad -shortest`), replaces the video in place, and deletes all temporary files so you get **one single complete `.mp4`** per video.
   - **Attribution & Permission Tracking**: Logs `timestamp,title,url,hashtags,permission_status` into `attribution.csv` inside your chosen save folder.
   - **Meta Business Suite Integration**: One-click **Meta Suite** button (and automatic open-on-finish option) to preview and manage uploads before publishing.
 - **Real-Time Animated Progress Bar** — Custom dark-theme progress bar featuring a rotating neon spinner, moving diagonal processing stripes, sweeping shimmer, real-time `yt-dlp` `%`/speed/ETA parsing, FFmpeg progress tracking, and immediate **Cancel** support.
