@@ -53,7 +53,8 @@ public final class ControllerAndUiTest {
                 test("swingModelsAndUiLayoutSmokeTest", ControllerAndUiTest::testSwingModelsAndUiLayoutSmokeTest),
                 test("processRunnerMissingToolAndActiveCancellation", ControllerAndUiTest::testProcessRunnerMissingToolAndActiveCancellation),
                 test("processRunnerResolvesLocalBundledBinaries", ControllerAndUiTest::testProcessRunnerResolvesLocalBundledBinaries),
-                test("unifiedSinglePassEditAndVoiceoverWorkflow", ControllerAndUiTest::testUnifiedSinglePassEditAndVoiceoverWorkflow)
+                test("unifiedSinglePassEditAndVoiceoverWorkflow", ControllerAndUiTest::testUnifiedSinglePassEditAndVoiceoverWorkflow),
+                test("batchSkipsFailedAndAudioOnlyItemsAndContinues", ControllerAndUiTest::testBatchSkipsFailedAndAudioOnlyItemsAndContinues)
         );
     }
 
@@ -814,7 +815,10 @@ public final class ControllerAndUiTest {
                     return new ProcessExecutor.ProcessResult(0, false);
                 }
                 if ("powershell".equals(cmd.get(0))) {
-                    String script = cmd.get(cmd.size() - 1);
+                    String encoded = cmd.get(cmd.size() - 1);
+                    String script = new String(
+                            java.util.Base64.getDecoder().decode(encoded),
+                            java.nio.charset.StandardCharsets.UTF_16LE);
                     int s = script.indexOf("SetOutputToWaveFile('") + "SetOutputToWaveFile('".length();
                     int e = script.indexOf("')", s);
                     Path wav = Path.of(script.substring(s, e));
@@ -851,6 +855,55 @@ public final class ControllerAndUiTest {
             assertEquals(1L, ffmpegRuns, "FFmpeg runs exactly once per video (single-pass)");
             long remainingFiles = Files.list(tempDir).count();
             assertEquals(1L, remainingFiles, "Only 1 complete MP4 remains (no temp video or wav files)");
+        } finally {
+            deleteRecursively(tempDir);
+        }
+    }
+
+    private static void testBatchSkipsFailedAndAudioOnlyItemsAndContinues() throws Exception {
+        Path tempDir = createTempDir();
+        try {
+            VideoMetadata failVid = sampleVideo(1, "101", "Broken Post", 15);
+            VideoMetadata photoPost = sampleVideo(2, "102", "Photo Slideshow", 15);
+            VideoMetadata goodVid = sampleVideo(3, "103", "Good Clip", 15);
+
+            StubProcessExecutor exec = new StubProcessExecutor();
+            exec.mergedHandler = (cmd, out, err, cancelled) -> {
+                String url = cmd.get(cmd.size() - 1);
+                String tpl = cmd.get(cmd.indexOf("-o") + 1);
+                if (url.endsWith("/101")) {
+                    out.accept("ERROR: [TikTok] 101: Video unavailable");
+                    return new ProcessExecutor.ProcessResult(1, false);
+                }
+                if (url.endsWith("/102")) {
+                    Files.write(tempDir.resolve(tpl.replace("%(ext)s", "m4a")), new byte[]{1, 2});
+                    return new ProcessExecutor.ProcessResult(0, false);
+                }
+                Files.write(tempDir.resolve(tpl.replace("%(ext)s", "mp4")), new byte[]{1, 2, 3});
+                return new ProcessExecutor.ProcessResult(0, false);
+            };
+            exec.splitHandler = (cmd, out, err, cancelled) -> {
+                Files.write(Path.of(cmd.get(cmd.size() - 1)), new byte[]{9, 9});
+                return new ProcessExecutor.ProcessResult(0, false);
+            };
+
+            TikTokToolController controller = new TikTokToolController(exec);
+            TikTokToolController.DownloadSummary summary = controller.downloadAndProcess(
+                    Arrays.asList(failVid, photoPost, goodVid),
+                    tempDir,
+                    VisualEditSettings.defaults(),
+                    false,
+                    null,
+                    null,
+                    () -> false);
+
+            assertEquals(3, summary.getTotalAttempted(), "3 videos attempted");
+            assertEquals(2, summary.getFailedCount(), "2 items skipped (unavailable + photo/audio-only)");
+            assertEquals(1, summary.getOutputFiles().size(), "1 valid video succeeded");
+            assertTrue(summary.getFailureDetails().get(0).contains("Video unavailable"),
+                    "Captures exact yt-dlp ERROR line");
+            assertTrue(summary.getFailureDetails().get(1).contains("Photo/audio-only"),
+                    "Identifies photo/audio-only post");
         } finally {
             deleteRecursively(tempDir);
         }

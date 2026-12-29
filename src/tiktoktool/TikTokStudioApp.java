@@ -100,8 +100,6 @@ public class TikTokStudioApp extends JFrame {
     private final AnimatedProgressBar progressBar = new AnimatedProgressBar();
     private final javax.swing.JCheckBox narrationCheckBox = new javax.swing.JCheckBox("Narration / Original Media", true);
     private final javax.swing.JCheckBox trackAttributionCheckBox = new javax.swing.JCheckBox("Track Attribution (CSV)", true);
-    private final javax.swing.JCheckBox openMetaSuiteCheckBox = new javax.swing.JCheckBox("Open Meta Business Suite", true);
-    private final JButton metaSuiteButton = new JButton("Meta Suite");
     private final JButton cancelButton = new JButton("Cancel");
     private final AccentButton downloadButton = new AccentButton(
             "Download Selected",
@@ -198,7 +196,7 @@ public class TikTokStudioApp extends JFrame {
         fetchButton.setPreferredSize(new Dimension(118, 30));
         rightFetchControls.add(fetchButton);
         runAllButton.setPreferredSize(new Dimension(132, 30));
-        runAllButton.setToolTipText("Fetch profile, download, apply crisp FFmpeg edits + 60s trim + voiceover, log attribution, and open Meta Suite in one click");
+        runAllButton.setToolTipText("Fetch profile, download, apply crisp FFmpeg edits + 60s trim + voiceover, and log attribution in one click");
         rightFetchControls.add(runAllButton);
 
         g.gridx = 2;
@@ -340,17 +338,14 @@ public class TikTokStudioApp extends JFrame {
         JPanel workflowBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
         workflowBar.add(narrationCheckBox);
         workflowBar.add(trackAttributionCheckBox);
-        workflowBar.add(openMetaSuiteCheckBox);
         bottom.add(workflowBar, BorderLayout.NORTH);
 
         bottom.add(progressBar, BorderLayout.CENTER);
 
         JPanel actionButtons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        metaSuiteButton.setPreferredSize(new Dimension(108, 32));
         cancelButton.setPreferredSize(new Dimension(92, 32));
         cancelButton.setEnabled(false);
         downloadButton.setPreferredSize(new Dimension(196, 32));
-        actionButtons.add(metaSuiteButton);
         actionButtons.add(cancelButton);
         actionButtons.add(downloadButton);
 
@@ -439,13 +434,6 @@ public class TikTokStudioApp extends JFrame {
             @Override
             public void actionPerformed(ActionEvent e) {
                 startDownloading();
-            }
-        });
-
-        metaSuiteButton.addActionListener(new ActionListener() {
-            @Override
-            public void actionPerformed(ActionEvent e) {
-                openMetaBusinessSuite();
             }
         });
     }
@@ -845,22 +833,25 @@ public class TikTokStudioApp extends JFrame {
                         }
                         try {
                             TikTokToolController.DownloadSummary summary = get();
-                            progressBar.setProgressState(
-                                    false,
-                                    false,
-                                    100.0,
-                                    "Completed " + summary.getTotalAttempted() + " video(s)");
-                            appendLog("All-in-One complete! Saved " + summary.getTotalAttempted() + " video(s) to: " + saveDir);
+                            int succeeded = summary.getTotalAttempted() - summary.getFailedCount();
+                            String doneMsg = summary.getFailedCount() > 0
+                                    ? "Completed " + succeeded + " of " + summary.getTotalAttempted()
+                                            + " video(s) (" + summary.getFailedCount() + " skipped)"
+                                    : "Completed " + succeeded + " video(s)";
+                            progressBar.setProgressState(false, false, 100.0, doneMsg);
+                            appendLog("All-in-One complete! Saved " + succeeded + " video(s) to: " + saveDir);
+                            if (summary.getFailedCount() > 0) {
+                                rightTabs.setSelectedIndex(1);
+                            }
                             if (trackAttributionCheckBox.isSelected()) {
                                 writeAttributionLog(saveDir, processedVideosRef);
                             }
-                            if (openMetaSuiteCheckBox.isSelected()) {
-                                openMetaBusinessSuite();
-                            }
                             JOptionPane.showMessageDialog(
                                     TikTokStudioApp.this,
-                                    "All-in-One completed " + summary.getTotalAttempted()
-                                            + " video(s) in:\n" + saveDir,
+                                    doneMsg + " in:\n" + saveDir
+                                            + (summary.getFailedCount() > 0
+                                                    ? "\n\nCheck the Activity Log tab for skipped item details."
+                                                    : ""),
                                     "All-in-One Complete",
                                     JOptionPane.INFORMATION_MESSAGE);
                         } catch (Exception ex) {
@@ -993,22 +984,25 @@ public class TikTokStudioApp extends JFrame {
                         }
                         try {
                             TikTokToolController.DownloadSummary summary = get();
-                            progressBar.setProgressState(
-                                    false,
-                                    false,
-                                    100.0,
-                                    "Completed " + summary.getTotalAttempted() + " video(s)");
+                            int succeeded = summary.getTotalAttempted() - summary.getFailedCount();
+                            String doneMsg = summary.getFailedCount() > 0
+                                    ? "Completed " + succeeded + " of " + summary.getTotalAttempted()
+                                            + " video(s) (" + summary.getFailedCount() + " skipped)"
+                                    : "Completed " + succeeded + " video(s)";
+                            progressBar.setProgressState(false, false, 100.0, doneMsg);
                             appendLog("All done! Saved to: " + saveDir);
+                            if (summary.getFailedCount() > 0) {
+                                rightTabs.setSelectedIndex(1);
+                            }
                             if (trackAttributionCheckBox.isSelected()) {
                                 writeAttributionLog(saveDir, selectedVideos);
                             }
-                            if (openMetaSuiteCheckBox.isSelected()) {
-                                openMetaBusinessSuite();
-                            }
                             JOptionPane.showMessageDialog(
                                     TikTokStudioApp.this,
-                                    "Completed processing " + summary.getTotalAttempted()
-                                            + " video(s) in:\n" + saveDir,
+                                    doneMsg + " in:\n" + saveDir
+                                            + (summary.getFailedCount() > 0
+                                                    ? "\n\nCheck the Activity Log tab for skipped item details."
+                                                    : ""),
                                     "Download Complete",
                                     JOptionPane.INFORMATION_MESSAGE);
                         } catch (Exception ex) {
@@ -1150,21 +1144,6 @@ public class TikTokStudioApp extends JFrame {
     private static String csvEscape(String value) {
         if (value == null) return "\"\"";
         return "\"" + value.replace("\"", "\"\"").replace("\r", " ").replace("\n", " ") + "\"";
-    }
-
-    private void openMetaBusinessSuite() {
-        String url = "https://business.facebook.com/latest/content_calendar";
-        try {
-            if (java.awt.Desktop.isDesktopSupported()
-                    && java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE)) {
-                java.awt.Desktop.getDesktop().browse(new java.net.URI(url));
-                appendLog("[Meta Business Suite] Opened " + url);
-            } else {
-                appendLog("[Meta Business Suite] Open manually: " + url);
-            }
-        } catch (Exception ex) {
-            appendLog("[Meta Business Suite] Could not open browser: " + ex.getMessage());
-        }
     }
 
     private void updateDownloadButtonLabel() {

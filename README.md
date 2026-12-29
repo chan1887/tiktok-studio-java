@@ -7,7 +7,7 @@
     <img src="https://img.shields.io/badge/Java-11%2B-orange?style=for-the-badge&logo=openjdk&logoColor=white" alt="Java 11+" />
     <img src="https://img.shields.io/badge/External%20JARs-0-brightgreen?style=for-the-badge" alt="Zero External JARs" />
     <img src="https://img.shields.io/badge/UI-Dark%20Swing-0F172A?style=for-the-badge" alt="Dark Swing UI" />
-    <img src="https://img.shields.io/badge/Tests-28%2F28%20Passing-10B981?style=for-the-badge" alt="28/28 Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-29%2F29%20Passing-10B981?style=for-the-badge" alt="29/29 Tests Passing" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows" />
   </p>
 </div>
@@ -30,7 +30,7 @@ TikTok Studio is a fast, multithreaded, **zero-external-JAR** desktop applicatio
 
 ## Key Features
 
-- **One-Click "Run All-in-One" Pipeline** — Paste a TikTok `@username` or URL and click **Run All-in-One** to fetch, select up to your limit (`10` / `20` / `50` / `All` / `Custom`), download, generate TTS voiceover, run **one single FFmpeg pass** (crop + 60s trim + crisp filters + voiceover merge), log `attribution.csv`, and open Meta Business Suite automatically.
+- **One-Click "Run All-in-One" Pipeline** — Paste a TikTok `@username` or URL and click **Run All-in-One** to fetch, select up to your limit (`10` / `20` / `50` / `All` / `Custom`), download, generate TTS voiceover, run **one single FFmpeg pass** (crop + 60s trim + crisp filters + voiceover merge), and log `attribution.csv` automatically.
 - **Unlimited Profile Fetching** — Paste any `@username` or `tiktok.com` profile/video URL (`Max Videos = 0` fetches all videos by default) to inspect **Title**, **Description**, **Hashtags**, **Likes**, **Shares**, **Views**, and **URL**.
 - **Instant In-Memory Table Sorting** — Click any column header (`Likes`, `Views`, `Shares`, `Title`, etc.) to sort smoothly on the spot.
 - **Smart Download Limit Prompt** — Check multiple videos and pick how many to process on the fly (**`10`**, **`20`**, **`50`**, **`All`**, or **`Custom...`**).
@@ -44,7 +44,6 @@ TikTok Studio is a fast, multithreaded, **zero-external-JAR** desktop applicatio
 - **All-in-One Post-Download Workflow (Enabled by Default)**
   - **Automated Offline Voiceover + Single-File Output**: Generates voiceover via Windows `System.Speech`, merges it cleanly into the `.mp4` (preserving full video duration with `-af apad -shortest`), replaces the video in place, and deletes all temporary files so you get **one single complete `.mp4`** per video.
   - **Attribution & Permission Tracking**: Logs `timestamp,title,url,hashtags,permission_status` into `attribution.csv` inside your chosen save folder.
-  - **Meta Business Suite Integration**: One-click **Meta Suite** button (and automatic open-on-finish option) to preview and manage uploads before publishing.
 - **Real-Time Animated Progress Bar** — Custom dark-theme progress bar featuring a rotating neon spinner, moving diagonal processing stripes, sweeping shimmer, real-time `yt-dlp` `%`/speed/ETA parsing, FFmpeg progress tracking, and immediate **Cancel** support.
 - **Portable Local `bin\` Support** — Automatically discovers standalone `ffmpeg.exe`, `ffprobe.exe`, and `yt-dlp.exe` placed in `bin\` next to `TikTokStudioApp.jar` before falling back to system `PATH`.
 
@@ -58,7 +57,7 @@ flowchart LR
     B --> C["yt-dlp Download\n(Live % Animation)"]
     C --> D["Windows TTS\nVoiceover (.wav)"]
     D --> E["Single-Pass FFmpeg\n(4:5 Crop, 60s Trim,\nCrisp Filters + Voiceover)"]
-    E --> F["1 Complete .mp4\n+ attribution.csv\n+ Meta Business Suite"]
+    E --> F["1 Complete .mp4\n+ attribution.csv"]
 ```
 
 ---
@@ -124,7 +123,7 @@ java -cp out\main tiktoktool.TikTokStudioApp
 jar --create --file TikTokStudioApp.jar --main-class tiktoktool.TikTokStudioApp -C out\main .
 ```
 
-### Run Offline Automated Tests (`28/28`)
+### Run Offline Automated Tests (`29/29`)
 ```powershell
 New-Item -ItemType Directory -Force out\test | Out-Null
 javac --release 11 -encoding UTF-8 -cp out\main -d out\test test\tiktoktool\*.java
